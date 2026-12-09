@@ -104,12 +104,31 @@ main { flex: 1; position: relative; min-width: 0; }
 }
 #canvas.panning { cursor: grabbing; }
 #canvas [data-node] { cursor: pointer; }
-#canvas [data-node]:hover circle { fill: #ddf4ff; }
+#canvas:not(.painting) [data-node]:hover circle:not(.colored) { fill: #ddf4ff; }
 #canvas [data-node]:hover circle.hit { fill: transparent; }
-#canvas [data-node]:hover circle.dot { fill: #54aeff; }
+#canvas:not(.painting) [data-node]:hover circle.dot { fill: #54aeff; }
 #canvas [data-edge] { cursor: pointer; }
-#canvas g[data-edge]:hover .edge-line { stroke: #0969da; stroke-width: 3; }
-#canvas g[data-edge]:hover .edge-arrow { fill: #0969da; }
+#canvas:not(.painting) g[data-edge]:hover .edge-line { stroke: #0969da; stroke-width: 3; }
+#canvas:not(.painting) g[data-edge]:hover .edge-arrow { fill: #0969da; }
+/* paint mode: keep the real colours visible, just make the target thicker */
+#canvas.painting [data-node], #canvas.painting [data-edge] { cursor: crosshair; }
+#canvas.painting g[data-edge]:hover .edge-line { stroke-width: 6; }
+#canvas.painting [data-node]:hover circle:not(.hit) { stroke-width: 4; }
+
+.paintbar { display: flex; gap: 6px; align-items: center; }
+#btn-paint { flex: 0 0 auto; padding: 6px 8px; }
+#btn-paint[aria-pressed="true"] { background: #0969da; color: #fff; border-color: #0969da; }
+#palette { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+.swatch {
+  flex: 0 0 auto;
+  width: 20px; height: 20px; padding: 0;
+  border: 1px solid #d0d7de; border-radius: 50%;
+  cursor: pointer; position: relative; overflow: hidden;
+}
+.swatch[aria-checked="true"], .swatch.custom.selected { outline: 2px solid #1f2328; outline-offset: 1px; }
+.swatch.none { background: #fff linear-gradient(135deg, transparent 45%, #cf222e 45%, #cf222e 55%, transparent 55%); }
+.swatch.custom { background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red); }
+.swatch.custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; border: 0; }
 #canvas.panning, #canvas.panning * { cursor: grabbing; }
 
 #editor {

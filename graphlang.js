@@ -21,6 +21,14 @@
  *   union(G,H)  join(G,H)  comp(G)   union, join (add every edge between), complement
  *   line(G)                          line graph; nodes are named a–b (directed: a→b)
  *   cart(G,H)  tensor(G,H)  strong(G,H)  lex(G,H)   graph products; nodes are named (g,h)
+ *   color(c, items...)               colours things that exist elsewhere in the text (draws nothing):
+ *                                    an edge (ab, a-b) -> that edge, a node (a, 1..3) -> that node,
+ *                                    a graph (K(1..3), G, ...) -> all its edges. c = red / #f80 / 1 / none.
+ *                                    Single edges/nodes beat whole graphs; otherwise the later one wins.
+ *   weight(12:5 a-b:x K(1..3):1)    sets weights of edges that exist elsewhere (draws nothing);
+ *                                    ab: (nothing after :) = no weight. Same priority rules as color.
+ *   Gnp(n, p[, seed])  Gnm(n, m[, seed])   random graphs G(n,p) / G(n,m) on nodes 1..n (or on
+ *                                    given names, e.g. Gnp(a..j, 0.3)); same seed -> same graph
  *
  * Result:
  *   nodes      node names in order of first appearance
@@ -33,6 +41,15 @@
  *   hints      Map name -> { x, y, group, scale } suggested positions (unit circle) for graphs with
  *              a well-known drawing, e.g. Petersen or line(Petersen) typed at the top level;
  *              group = one per occurrence, scale = how large to draw it (1 = normal)
+ *   randoms    one entry per Gnp/Gnm written in the text: { seed: {start,end} | null, insert }
+ *              (where the seed is, or where to insert one) so new seeds can be written in
+ *   randomNodes  Set of node names produced by Gnp/Gnm
+ *   edges[i].color, nodeColors (Map name -> colour)   resolved colours (#rrggbb), null = default
+ *   colorCalls one entry per color(...) at the top level, so the app can rewrite them:
+ *              { start, end, colorText, color, insert, items: [{ start, end, kind, keys }] }
+ *              kind = 'edge' | 'node' | 'graph'; keys = edge keys 'a\u0000b' or node names
+ *   weightCalls  like colorCalls, for weight(...): { start, end, insert, items: [{ ..., w }] };
+ *              edges[i].wSet = true when the weight comes from weight(...)
  *   errors     [{ line, msg }]
  *   defNames   Set of defined graph names
  */
@@ -44,6 +61,44 @@
   const DEF_RE = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^()]*)\))?\s*=([\s\S]*)$/;
   const MAX_RANGE = 1000;
   const MAX_PRODUCT = 2000;
+  const RANDOM_FUNCS = new Set(['Gnp', 'Gnm']);
+  // colour classes 1, 2, 3, ... (also the canvas palette)
+  const PALETTE = ['#e5534b', '#2f81f7', '#2da44e', '#e8912d', '#8957e5', '#d4a72c', '#1b9e9e', '#d6409f', '#6e7781', '#1f2328'];
+  const COLOR_NAMES = {
+    red: PALETTE[0], blue: PALETTE[1], green: PALETTE[2], orange: PALETTE[3], purple: PALETTE[4],
+    yellow: PALETTE[5], teal: PALETTE[6], pink: PALETTE[7], gray: PALETTE[8], grey: PALETTE[8], black: PALETTE[9],
+    brown: '#8b5a2b', cyan: '#17a2b8', white: '#ffffff',
+  };
+  // 'red' / '#f80' / '#ff8800' / '3' -> '#rrggbb'; 'none' -> null; unknown -> undefined
+  function resolveColor(t) {
+    t = t.trim().toLowerCase();
+    if (t === 'none') return null;
+    if (/^\d+$/.test(t)) { const i = Number(t); return i >= 1 && i <= PALETTE.length ? PALETTE[i - 1] : undefined; }
+    if (/^#[0-9a-f]{3}$/.test(t)) return '#' + [...t.slice(1)].map((c) => c + c).join('');
+    if (/^#[0-9a-f]{6}$/.test(t)) return t;
+    return COLOR_NAMES[t];
+  }
+  const MAX_RANDOM_NODES = 500;
+  const MAX_RANDOM_EDGES = 5000;
+
+  // Small seeded PRNG (mulberry32): the same seed always gives the same graph.
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  // seeds are usually integers, but any text works
+  function seedOf(text) {
+    if (/^-?\d+$/.test(text)) return Number(text) >>> 0;
+    let h = 2166136261;
+    for (const ch of text) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+    return h >>> 0;
+  }
 
   class Fail extends Error {}
   const fail = (msg) => { throw new Fail(msg); };
@@ -99,6 +154,24 @@
     return segs;
   }
   const isSpaceSep = (ch) => /[\s,;]/.test(ch);
+
+  // where a # comment starts, or -1. Inside quotes # is text; inside ( ) a hex colour
+  // such as color(#f80, ab) is not a comment.
+  function commentStart(s) {
+    let depth = 0, inQuote = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '"') { inQuote = !inQuote; continue; }
+      if (inQuote) continue;
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      else if (ch === '#') {
+        if (depth > 0 && /^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9A-Za-z_])/.test(s.slice(i))) continue;
+        return i;
+      }
+    }
+    return -1;
+  }
 
   function balanced(s) {
     let d = 0, inQuote = false;
@@ -172,14 +245,18 @@
     const out = {
       nodes: [], edges: [], tokens: [], errors: [],
       spans: new Map(), generated: new Set(), defNames: new Set(), hints: new Map(),
+      randoms: [], randomNodes: new Set(),
+      nodeColors: new Map(), colorCalls: [], weightCalls: [],
     };
+    let curLine = 0;
+    const randomSeen = new Set();   // a Gnp inside a definition is evaluated once per use
     let hintGroup = 0;
 
     // ---- lines (offsets are kept so tokens can be rewritten in place) ----
     const lines = [];
     let offset = 0;
     text.split('\n').forEach((raw, i) => {
-      const hash = indexOutside(raw, '#');
+      const hash = commentStart(raw);
       lines.push({ text: hash >= 0 ? raw.slice(0, hash) : raw, start: offset, no: i + 1 });
       offset += raw.length + 1;
     });
@@ -191,7 +268,7 @@
       if (!m) continue;
       ln.isDef = true;
       const name = m[1];
-      if (VERTEX_FUNCS.has(name) || GRAPH_FUNCS.has(name)) {
+      if (VERTEX_FUNCS.has(name) || GRAPH_FUNCS.has(name) || RANDOM_FUNCS.has(name) || name === 'color' || name === 'weight') {
         out.errors.push({ line: ln.no, msg: `「${name}」是內建名稱，不能重新定義` });
         continue;
       }
@@ -315,6 +392,144 @@
         }));
     }
 
+    // Gnp(n, p[, seed]): every pair independently with probability p.
+    // Gnm(n, m[, seed]): exactly m edges, chosen uniformly among all pairs.
+    // Directed mode uses ordered pairs. No self-loops.
+    function randomGraph(name, inner, innerStart, ctx) {
+      const args = splitTop(inner, innerStart, (ch) => ch === ',');
+      if (args.length < 2 || args.length > 3) {
+        fail(`${name}(n, ${name === 'Gnp' ? 'p' : 'm'}[, seed])：要 2 或 3 個參數，這裡有 ${args.length} 個`);
+      }
+      // remember where the seed goes, once per place in the text (for the 🎲 button)
+      const at = innerStart + inner.length;
+      if (!randomSeen.has(at)) {
+        randomSeen.add(at);
+        out.randoms.push(args[2]
+          ? { seed: { start: args[2].start, end: args[2].start + args[2].text.length }, insert: at }
+          : { seed: null, insert: at });
+      }
+
+      const first = args[0].text.trim();
+      let names;
+      if (/^\d+$/.test(first)) {
+        const n = Number(first);
+        if (n > MAX_RANDOM_NODES) fail(`${name}：最多 ${MAX_RANDOM_NODES} 個節點`);
+        names = Array.from({ length: n }, (_, i) => ({ name: String(i + 1), gen: true }));
+      } else {
+        names = vertexArgs(args[0].text, args[0].start, ctx).flat();
+        if (names.length > MAX_RANDOM_NODES) fail(`${name}：最多 ${MAX_RANDOM_NODES} 個節點`);
+      }
+      const vs = [...new Map(names.map((v) => [v.name, v])).values()];   // drop repeated names
+      const n = vs.length;
+      const pairCount = directed ? n * (n - 1) : (n * (n - 1)) / 2;
+      const pair = (k) => {      // k-th pair, in a fixed order
+        if (directed) { const i = Math.floor(k / (n - 1)); let j = k % (n - 1); if (j >= i) j++; return [i, j]; }
+        let i = 0, row = n - 1;
+        while (k >= row) { k -= row; i++; row--; }
+        return [i, i + 1 + k];
+      };
+
+      const second = args[1].text.trim();
+      const random = rng(args[2] ? seedOf(args[2].text.trim()) : 1);
+      const picked = [];
+      if (name === 'Gnp') {
+        const p = Number(second);
+        if (second === '' || !Number.isFinite(p) || p < 0 || p > 1) fail(`Gnp：p 要是 0 到 1 之間的數，這裡是「${second}」`);
+        if (p * pairCount > MAX_RANDOM_EDGES * 1.2) fail(`Gnp：預期會有 ${Math.round(p * pairCount)} 條邊，太多了（最多約 ${MAX_RANDOM_EDGES}）`);
+        for (let k = 0; k < pairCount; k++) if (random() < p) picked.push(k);
+      } else {
+        if (!/^\d+$/.test(second)) fail(`Gnm：m 要是非負整數，這裡是「${second}」`);
+        const m = Number(second);
+        if (m > pairCount) fail(`Gnm：${n} 個節點最多只有 ${pairCount} 條邊，這裡要 ${m} 條`);
+        if (m > MAX_RANDOM_EDGES) fail(`Gnm：最多 ${MAX_RANDOM_EDGES} 條邊`);
+        // choose m distinct pairs (partial Fisher–Yates on the pair indices, stored sparsely)
+        const swapped = new Map();
+        for (let i = 0; i < m; i++) {
+          const j = i + Math.floor(random() * (pairCount - i));
+          const vj = swapped.has(j) ? swapped.get(j) : j;
+          swapped.set(j, swapped.has(i) ? swapped.get(i) : i);
+          picked.push(vj);
+        }
+        picked.sort((x, y) => x - y);
+      }
+      if (picked.length > MAX_RANDOM_EDGES) fail(`${name}：產生了 ${picked.length} 條邊，太多了（最多 ${MAX_RANDOM_EDGES}）`);
+
+      const g = newGraph();
+      for (const v of vs) { addV(g, v.name, v.gen); out.randomNodes.add(v.name); }
+      for (const k of picked) {
+        const [i, j] = pair(k);
+        addE(g, vs[i].name, vs[j].name, null, { simple: true });
+      }
+      return g;
+    }
+
+    // color(c, items...): only records what to colour; resolved after the whole graph is built
+    function colorCall(inner, innerStart, ctx) {
+      if (!ctx.lit) fail('color(...) 只能寫在最外層，不能放進定義或運算裡');
+      const pieces = splitTop(inner, innerStart, isSpaceSep);
+      if (!pieces.length) fail('color(顏色, 邊或點...)：少了顏色');
+      const colorText = pieces[0].text;
+      const color = resolveColor(colorText);
+      if (color === undefined) {
+        fail(`color：不認得顏色「${colorText}」（可以用 red、blue、green、orange、purple、#f80、1..${PALETTE.length} 或 none）`);
+      }
+      const inside = { lit: false, env: null, stack: [] };
+      const items = pieces.slice(1).map((piece) => {
+        const t = piece.text;
+        const isGraph = parseCall(t) || t === 'Petersen' || (IDENT.test(t) && defs.has(t));
+        const g = evalItem(piece, inside);
+        const kind = isGraph ? 'graph' : g.es.length ? 'edge' : 'node';
+        const keys = kind === 'node' ? g.vs : g.es.map((e) => edgeKey(e.a, e.b));
+        return { start: piece.start, end: piece.start + t.length, kind, keys, text: t };
+      });
+      out.colorCalls.push({
+        start: innerStart - 'color('.length, end: innerStart + inner.length + 1,
+        colorText, color, insert: innerStart + inner.length, items, line: curLine,
+      });
+      return newGraph();
+    }
+    // weight(item:w ...): only records what to set; resolved after the whole graph is built
+    function weightCall(inner, innerStart, ctx) {
+      if (!ctx.lit) fail('weight(...) 只能寫在最外層，不能放進定義或運算裡');
+      const pieces = splitTop(inner, innerStart, isSpaceSep);
+      if (!pieces.length) fail('weight(邊:權重 ...)：裡面是空的，例如 weight(12:5)');
+      const inside = { lit: false, env: null, stack: [] };
+      const items = pieces.map((piece) => {
+        const t = piece.text;
+        const colon = lastColonTop(t);
+        if (colon < 0) fail(`weight：「${t}」少了「:權重」，例如 ${t}:5（留空 ${t}: ＝不要權重）`);
+        const body = t.slice(0, colon);
+        const w = t.slice(colon + 1);
+        if (w.includes('"')) fail(`weight：「${t}」的權重裡不能有引號`);
+        const isGraph = parseCall(body) || body === 'Petersen' || (IDENT.test(body) && defs.has(body));
+        const g = evalItem({ text: body, start: piece.start }, inside);
+        if (!g.es.length) fail(`weight：「${body}」不是邊（weight 只能給邊）`);
+        return {
+          start: piece.start, end: piece.start + t.length, kind: isGraph ? 'graph' : 'edge',
+          keys: g.es.map((e) => edgeKey(e.a, e.b)), w: w === '' ? null : w, text: t,
+        };
+      });
+      out.weightCalls.push({
+        start: innerStart - 'weight('.length, end: innerStart + inner.length + 1,
+        insert: innerStart + inner.length, items, line: curLine,
+      });
+      return newGraph();
+    }
+    // last ':' outside quotes and brackets ('K(1..3):1' -> 7), or -1
+    function lastColonTop(t) {
+      let depth = 0, inQuote = false, at = -1;
+      for (let i = 0; i < t.length; i++) {
+        const ch = t[i];
+        if (ch === '"') inQuote = !inQuote;
+        else if (inQuote) continue;
+        else if (ch === '(' || ch === '[') depth++;
+        else if (ch === ')' || ch === ']') depth--;
+        else if (ch === ':' && depth === 0) at = i;
+      }
+      return at;
+    }
+    function edgeKey(a, b) { return directed || a < b ? a + '\u0000' + b : b + '\u0000' + a; }
+
     function evalCall(name, inner, innerStart, ctx) {
       if (VERTEX_FUNCS.has(name) || defs.has(name)) {
         const parts = vertexArgs(inner, innerStart, ctx);
@@ -325,6 +540,9 @@
         }
         return generator(name, parts, flat, ctx);
       }
+      if (RANDOM_FUNCS.has(name)) return randomGraph(name, inner, innerStart, ctx);
+      if (name === 'color') return colorCall(inner, innerStart, ctx);
+      if (name === 'weight') return weightCall(inner, innerStart, ctx);
       if (GRAPH_FUNCS.has(name)) {
         const inside = { lit: false, env: ctx.env, stack: ctx.stack };
         const args = splitTop(inner, innerStart, (ch) => ch === ',').map((a) => evalItems(a.text, a.start, inside));
@@ -554,6 +772,7 @@
     const top = newGraph();
     for (const ln of lines) {
       if (ln.isDef) continue;
+      curLine = ln.no;
       for (const piece of splitTop(ln.text, ln.start, isSpaceSep)) {
         try {
           mergeInto(top, evalItem(piece, { lit: true, env: null, stack: [] }));
@@ -565,7 +784,7 @@
     }
 
     // edges made by generators/operations don't double up edges that exist anyway
-    const key = (a, b) => (directed || a < b ? a + '\u0000' + b : b + '\u0000' + a);
+    const key = edgeKey;
     const taken = new Set(top.es.filter((e) => !e.simple).map((e) => key(e.a, e.b)));
     for (const e of top.es) {
       if (e.simple) {
@@ -573,8 +792,56 @@
         if (taken.has(k)) continue;
         taken.add(k);
       }
-      out.edges.push({ a: e.a, b: e.b, w: e.w, tok: e.tok, seg: e.seg });
+      out.edges.push({ a: e.a, b: e.b, w: e.w, tok: e.tok, seg: e.seg, color: null });
     }
+
+    // colours: single edges/nodes (strength 1) beat whole graphs (0); equal strength -> later wins
+    const edgeIdx = new Map();
+    out.edges.forEach((e, i) => {
+      const k = key(e.a, e.b);
+      if (!edgeIdx.has(k)) edgeIdx.set(k, []);
+      edgeIdx.get(k).push(i);
+    });
+    const edgeBest = new Map(), nodeBest = new Map();
+    const show = (k) => k.split('\u0000').join(directed ? '→' : '–');
+    for (const c of out.colorCalls) {
+      for (const it of c.items) {
+        const strength = it.kind === 'graph' ? 0 : 1;
+        for (const k of it.keys) {
+          if (it.kind === 'node') {
+            if (!top.vset.has(k)) { out.errors.push({ line: c.line, msg: `color：圖裡沒有節點「${k}」` }); continue; }
+            const cur = nodeBest.get(k);
+            if (!cur || strength >= cur.s) nodeBest.set(k, { s: strength, color: c.color });
+          } else {
+            if (!edgeIdx.has(k)) {
+              if (it.kind === 'edge') out.errors.push({ line: c.line, msg: `color：圖裡沒有邊 ${show(k)}（color 只幫已經有的邊塗色）` });
+              continue;
+            }
+            const cur = edgeBest.get(k);
+            if (!cur || strength >= cur.s) edgeBest.set(k, { s: strength, color: c.color });
+          }
+        }
+      }
+    }
+    for (const [k, v] of edgeBest) for (const i of edgeIdx.get(k)) out.edges[i].color = v.color;
+
+    // weights from weight(...): same rules (single edges beat whole graphs, else later wins)
+    const weightBest = new Map();
+    for (const c of out.weightCalls) {
+      for (const it of c.items) {
+        const strength = it.kind === 'graph' ? 0 : 1;
+        for (const k of it.keys) {
+          if (!edgeIdx.has(k)) {
+            if (it.kind === 'edge') out.errors.push({ line: c.line, msg: `weight：圖裡沒有邊 ${show(k)}（weight 只幫已經有的邊設權重）` });
+            continue;
+          }
+          const cur = weightBest.get(k);
+          if (!cur || strength >= cur.s) weightBest.set(k, { s: strength, w: it.w });
+        }
+      }
+    }
+    for (const [k, v] of weightBest) for (const i of edgeIdx.get(k)) { out.edges[i].w = v.w; out.edges[i].wSet = true; }
+    for (const [k, v] of nodeBest) if (v.color) out.nodeColors.set(k, v.color);
     out.nodes = top.vs;
     out.generated = top.gen;
     out.errors.sort((x, y) => x.line - y.line);
@@ -582,5 +849,7 @@
   }
 
   root.parseGraph = parseGraph;
-  if (typeof module !== 'undefined') module.exports = { parseGraph };
+  root.GRAPH_PALETTE = PALETTE;
+  root.resolveColor = resolveColor;
+  if (typeof module !== 'undefined') module.exports = { parseGraph, resolveColor, GRAPH_PALETTE: PALETTE };
 })(typeof window !== 'undefined' ? window : globalThis);

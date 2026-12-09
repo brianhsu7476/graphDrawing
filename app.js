@@ -24,7 +24,15 @@ const STYLE = {
   dotRadius: 7,        // node size when names are hidden
   dotFill: '#0969da',
   dotDragFill: '#54aeff',
+  coloredEdgeWidth: 3,
 };
+
+// is a #rrggbb colour dark enough to need white text on it?
+function isDark(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  const r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+  return 0.299 * r + 0.587 * g + 0.114 * b < 150;
+}
 
 // ---------- state ----------
 // nodes: string[]; edges: {a, b, w}[]  (w = weight label or null; duplicates kept = multi-edges)
@@ -242,11 +250,11 @@ function centeredText(x, y, str, size, fill, halo) {
 }
 
 // Arrowhead as a plain triangle with its tip at `tip`, pointing along `dir`.
-function arrowHead(tip, dir, interactive) {
+function arrowHead(tip, dir, interactive, color = STYLE.edgeStroke) {
   const L = 11, W = 5;
   const bx = tip.x - dir.x * L, by = tip.y - dir.y * L;
   const nx = -dir.y * W, ny = dir.x * W;
-  const attrs = { points: `${tip.x},${tip.y} ${bx + nx},${by + ny} ${bx - nx},${by - ny}`, fill: STYLE.edgeStroke };
+  const attrs = { points: `${tip.x},${tip.y} ${bx + nx},${by + ny} ${bx - nx},${by - ny}`, fill: color };
   if (interactive) attrs.class = 'edge-arrow';
   return el('polygon', attrs);
 }
@@ -265,12 +273,12 @@ function buildScene(interactive = true) {
   graph.edges.forEach((e, i) => {
     const geo = edgeGeometry(e, info[i]);
     const attrs = {
-      d: geo.d, fill: 'none', stroke: STYLE.edgeStroke,
-      'stroke-width': STYLE.edgeWidth, 'stroke-linecap': 'round',
+      d: geo.d, fill: 'none', stroke: e.color || STYLE.edgeStroke,
+      'stroke-width': e.color ? STYLE.coloredEdgeWidth : STYLE.edgeWidth, 'stroke-linecap': 'round',
     };
     const g = el('g', interactive ? { 'data-edge': i } : {});
     g.appendChild(el('path', interactive ? { ...attrs, class: 'edge-line' } : attrs));
-    if (directed) g.appendChild(arrowHead(geo.end, geo.dir, interactive));
+    if (directed) g.appendChild(arrowHead(geo.end, geo.dir, interactive, e.color || STYLE.edgeStroke));
     // wide invisible stroke so thin edges are easy to click
     if (interactive) g.appendChild(el('path', { d: geo.d, fill: 'none', stroke: 'transparent', 'stroke-width': 14 }));
     edgeLayer.appendChild(g);
@@ -286,15 +294,17 @@ function buildScene(interactive = true) {
     const p = pos.get(n);
     const g = el('g', interactive ? { 'data-node': n } : {});
     const dragging = drag && drag.type === 'node' && drag.name === n;
+    const color = graph.nodeColors.get(n) || null;
     if (showLabels) {
       g.appendChild(el('circle', {
         cx: p.x, cy: p.y, r: radius(n),
-        fill: dragging ? STYLE.dragFill : STYLE.nodeFill,
-        stroke: STYLE.nodeStroke, 'stroke-width': STYLE.nodeStrokeWidth,
+        fill: color || (dragging ? STYLE.dragFill : STYLE.nodeFill),
+        stroke: color && color !== '#ffffff' ? color : STYLE.nodeStroke, 'stroke-width': STYLE.nodeStrokeWidth,
+        ...(color && interactive ? { class: 'colored' } : {}),
       }));
-      g.appendChild(centeredText(p.x, p.y, n, 14, STYLE.textFill, false));
+      g.appendChild(centeredText(p.x, p.y, n, 14, color && isDark(color) ? '#ffffff' : STYLE.textFill, false));
     } else {
-      const dot = { cx: p.x, cy: p.y, r: radius(n), fill: dragging ? STYLE.dotDragFill : STYLE.dotFill };
+      const dot = { cx: p.x, cy: p.y, r: radius(n), fill: color || (dragging ? STYLE.dotDragFill : STYLE.dotFill) };
       if (interactive) {
         dot.class = 'dot';
         // the name on hover, and a larger invisible target so small dots are easy to grab
@@ -482,7 +492,8 @@ function placeNewNodes(newNodes) {
 }
 
 // ---------- text -> graph ----------
-function applyText() {
+// relayout: existing nodes to lay out again as well (e.g. after new random edges)
+function applyText(relayout = null) {
   appliedText = input.value;
   const next = parse(input.value);
   const nextSet = new Set(next.nodes);
@@ -491,14 +502,19 @@ function applyText() {
   graph = next;
 
   const fresh = graph.nodes.filter((n) => !pos.has(n));
+  const again = relayout ? graph.nodes.filter((n) => relayout.has(n) && pos.has(n)) : [];
+  if (!fresh.length && again.length) {
+    runLayout(new Set(again), { iterations: 300 });   // records the undo step when it finishes
+    return;
+  }
   if (!fresh.length) { render(); save(); commitHistory(); return; }
 
   const keptAny = fresh.length < graph.nodes.length;
   const pinned = placeHinted(fresh);       // e.g. Petersen in its classic shape; the layout leaves these alone
   const rest = fresh.filter((n) => !pinned.has(n));
   placeNewNodes(rest);
-  if (rest.length) {
-    runLayout(new Set(rest), keptAny ? { iterations: 150 } : { iterations: 300, fitAfter: true });
+  if (rest.length || again.length) {
+    runLayout(new Set([...rest, ...again]), keptAny ? { iterations: again.length ? 300 : 150 } : { iterations: 300, fitAfter: true });
   } else {
     if (keptAny) render(); else fitView();
     save();
@@ -860,10 +876,6 @@ function editNode(name) {
 
 function editEdge(i) {
   const e = graph.edges[i];
-  if (e.tok === null) {
-    notify('這條邊是由 K(...)、定義或運算產生的，不能單獨改權重；可以另外寫一條有權重的邊');
-    return;
-  }
   const geo = edgeGeometry(e, edgeLayout()[i]);
   openEditor(geo.lx, geo.ly, e.w ?? '', '權重（留空＝無）', (v) => {
     if (/[\s,;#()[\]"]/.test(v)) return '權重不能包含空白或 , ; # ( ) [ ] "';
@@ -891,10 +903,38 @@ function renameNode(oldName, newName) {
   applyText();
 }
 
+// A typed edge (ab:5) gets its weight written into its own token. An edge made by K(...),
+// a definition, an operation, ... has no token, so its weight goes into a weight(...) line.
 function setEdgeWeight(i, w) {
-  const g = parse(input.value);
+  const before = input.value;
+  const e0 = parse(before).edges[i];
+  const key = edgeKeyOf(e0.a, e0.b);
+  const own = (it) => it.kind === 'edge' && it.keys.length === 1 && it.keys[0] === key;
+  const rebuild = (c, rest) => `weight(${rest.map((it) => it.text).join(' ')})`;
+  let text;
+  if (e0.tok === null) {
+    const item = tokenText([e0.a, e0.b], null, true, '-') + ':' + (w ?? '');
+    const weightOf = (g) => { const f = g.edges.find((x) => edgeKeyOf(x.a, x.b) === key); return f ? f.w : null; };
+    text = setModifier(before, {
+      callsOf: (g) => g.weightCalls, own, rebuild,
+      isRight: (g) => weightOf(g) === w,
+      candidate: () => true,
+      addText: (c) => (c.items.length ? ' ' : '') + item,
+      newLine: `weight(${item})`,
+    });
+  } else {
+    // drop weight(...) items that would hide the token's own weight, then edit the token
+    text = setModifier(before, { callsOf: (g) => g.weightCalls, own, rebuild, isRight: () => true });
+    text = setTokenWeight(text, i, w);
+  }
+  if (text === before) return;
+  input.value = text;
+  applyText();
+}
+function setTokenWeight(source, i, w) {
+  const g = parse(source);
   const e = g.edges[i];
-  if (e.w === w) return;
+  if (e.w === w) return source;
   const tk = g.tokens[e.tok];
   let text;
   if (tk.parts.length === 2) {
@@ -905,11 +945,143 @@ function setEdgeWeight(i, w) {
       .map((p, j) => tokenText([p, tk.parts[j + 1]], j === e.seg ? w : tk.w, false, tk.sep))
       .join(' ');
   }
-  input.value = replaceSpans(input.value, [{ start: tk.start, end: tk.end, text }]);
-  applyText();
+  return replaceSpans(source, [{ start: tk.start, end: tk.end, text }]);
 }
 
 // ---------- interaction ----------
+// ---------- paint mode ----------
+// Colours live in the text as color(c, items...) lines (see graphlang.js). Painting rewrites them:
+// the clicked edge/node is first taken out of every color(...) that names exactly it, then, if it
+// doesn't already come out in the wanted colour (e.g. from color(red, K(1..6))), it is added to
+// the last color(...) of that colour, or to a new color(...) line at the end.
+const PAINT_COLORS = ['red', 'blue', 'green', 'orange', 'purple', 'yellow', 'teal', 'black'];
+let painting = false;
+let paintColor = 'red';   // colour text written into color(...): a name, '#rrggbb' or 'none'
+
+const edgeKeyOf = (a, b) => (directed || a < b ? a + '\u0000' + b : b + '\u0000' + a);
+
+function paintEdge(i) {
+  const e = graph.edges[i];
+  const key = edgeKeyOf(e.a, e.b);
+  paint('edge', key, tokenText([e.a, e.b], null, true, '-'),
+    (g) => { const f = g.edges.find((x) => edgeKeyOf(x.a, x.b) === key); return f ? f.color : null; });
+}
+function paintNode(name) {
+  paint('node', name, tokenText([name], null, false, '-'), (g) => g.nodeColors.get(name) || null);
+}
+
+function paint(kind, key, itemText, colorOf) {
+  flushInput();
+  if (editing) closeEditor();
+  const want = paintColor === 'none' ? null : resolveColor(paintColor);
+  const before = input.value;
+  const text = setModifier(before, {
+    callsOf: (g) => g.colorCalls,
+    own: (it) => it.kind === kind && it.keys.length === 1 && it.keys[0] === key,
+    rebuild: (c, rest) => `color(${c.colorText}, ${rest.map((it) => it.text).join(' ')})`,
+    isRight: (g) => colorOf(g) === want,
+    candidate: (c) => resolveColor(c.colorText) === want,
+    addText: (c) => (c.items.length ? ' ' : ', ') + itemText,
+    newLine: `color(${paintColor}, ${itemText})`,
+  });
+  if (text === before) return;
+  input.value = text;
+  applyText();
+}
+
+// Shared by color(...) and weight(...): lines that modify things defined elsewhere.
+//   1. take the target out of every call that names exactly it (own); a call left empty is removed
+//   2. if the result isn't right yet, add the item to the last candidate call, or else to a new line
+function setModifier(text, { callsOf, own, rebuild, isRight, candidate, addText, newLine }) {
+  if (own) {
+    const reps = [];
+    for (const c of callsOf(parse(text))) {
+      if (!c.items.some(own)) continue;
+      const rest = c.items.filter((it) => !own(it));
+      reps.push(rest.length ? { start: c.start, end: c.end, text: rebuild(c, rest) } : removeCallSpan(text, c));
+    }
+    text = replaceSpans(text, reps);
+  }
+  if (isRight(parse(text))) return text;
+  const cands = callsOf(parse(text)).filter(candidate);
+  if (cands.length) {
+    const c = cands[cands.length - 1];
+    const tryText = replaceSpans(text, [{ start: c.insert, end: c.insert, text: addText(c) }]);
+    if (isRight(parse(tryText))) return tryText;
+  }
+  return text.replace(/\s*$/, '') + (text.trim() ? '\n' : '') + newLine;
+}
+
+// span that removes a whole color(...) call, with its line if nothing else is on it
+function removeCallSpan(text, c) {
+  const lineStart = text.lastIndexOf('\n', c.start - 1) + 1;
+  let lineEnd = text.indexOf('\n', c.end);
+  if (lineEnd < 0) lineEnd = text.length;
+  if (!text.slice(lineStart, c.start).trim() && !text.slice(c.end, lineEnd).trim()) {
+    if (lineEnd < text.length) return { start: lineStart, end: lineEnd + 1, text: '' };
+    return { start: Math.max(0, lineStart - 1), end: lineEnd, text: '' };
+  }
+  let end = c.end;
+  while (end < lineEnd && /[ \t,;]/.test(text[end])) end++;
+  return { start: c.start, end, text: '' };
+}
+
+const paintBtn = document.getElementById('btn-paint');
+const paletteEl = document.getElementById('palette');
+const customColor = document.getElementById('custom-color');
+function setPainting(on) {
+  painting = on;
+  paintBtn.setAttribute('aria-pressed', String(on));
+  svg.classList.toggle('painting', on);
+  if (on && editing) closeEditor();
+}
+function selectPaint(colorText) {
+  paintColor = colorText;
+  for (const b of paletteEl.querySelectorAll('[data-color]')) {
+    b.setAttribute('aria-checked', String(b.dataset.color === colorText));
+  }
+  customColor.parentElement.classList.toggle('selected', colorText.startsWith('#'));
+  setPainting(true);
+}
+PAINT_COLORS.forEach((name, k) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'swatch';
+  b.dataset.color = name;
+  b.style.background = resolveColor(name);
+  b.title = `${name}（快捷鍵 ${k + 1}）`;
+  b.setAttribute('role', 'radio');
+  b.addEventListener('click', () => selectPaint(name));
+  paletteEl.insertBefore(b, customColor.parentElement);
+});
+{
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'swatch none';
+  b.dataset.color = 'none';
+  b.title = '清除顏色（快捷鍵 0）';
+  b.setAttribute('role', 'radio');
+  b.addEventListener('click', () => selectPaint('none'));
+  paletteEl.insertBefore(b, customColor.parentElement);
+}
+customColor.addEventListener('input', () => selectPaint(customColor.value.toLowerCase()));
+customColor.addEventListener('click', () => selectPaint(customColor.value.toLowerCase()));
+paintBtn.addEventListener('click', () => setPainting(!painting));
+selectPaint('red');
+setPainting(false);
+
+// in paint mode: 1–8 pick a colour, 0 = clear, Esc leaves paint mode
+document.addEventListener('keydown', (e) => {
+  if (!painting || e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t === input || t === editor || (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) return;
+  if (e.key === 'Escape') { setPainting(false); return; }
+  if (/^[0-8]$/.test(e.key)) {
+    selectPaint(e.key === '0' ? 'none' : PAINT_COLORS[Number(e.key) - 1]);
+    e.preventDefault();
+  }
+});
+
 const CLICK_SLOP = 4;   // px of movement before a press becomes a drag instead of a click
 
 svg.addEventListener('pointerdown', (e) => {
@@ -958,6 +1130,11 @@ function endDrag(e) {
   if (d.moved) { save(); if (d.type === 'node') commitHistory(); return; }
   if (e.type !== 'pointerup' || d.stale) return;
   // a click, not a drag
+  if (painting) {
+    if (d.type === 'node') paintNode(d.name);
+    else if (d.edge !== null && d.edge < graph.edges.length) paintEdge(d.edge);
+    return;
+  }
   if (d.type === 'node') editNode(d.name);
   else if (d.edge !== null && d.edge < graph.edges.length) editEdge(d.edge);
 }
@@ -992,6 +1169,30 @@ document.getElementById('btn-shuffle').addEventListener('click', () => {
   runLayout(null, { iterations: 400, fitAfter: true });
 });
 document.getElementById('btn-fit').addEventListener('click', () => { fitView(); save(); });
+document.getElementById('btn-reroll').addEventListener('click', reroll);
+
+// 🎲: write new seeds into every Gnp(...) / Gnm(...) in the text, then lay those nodes out again.
+// The seed lives in the text, so the result is kept by undo, export/import and retyping.
+function reroll() {
+  flushInput();
+  if (editing) closeEditor();
+  const g = parse(input.value);
+  if (!g.randoms.length) {
+    notify('文字裡沒有 Gnp(...) 或 Gnm(...)，例如 Gnp(10, 0.3)');
+    return;
+  }
+  const used = new Set();
+  const reps = g.randoms.map((r) => {
+    let seed;
+    do seed = String(1 + Math.floor(Math.random() * 99999)); while (used.has(seed));
+    used.add(seed);
+    return r.seed
+      ? { start: r.seed.start, end: r.seed.end, text: ' ' + seed }
+      : { start: r.insert, end: r.insert, text: ', ' + seed };
+  });
+  input.value = replaceSpans(input.value, reps);
+  applyText(g.randomNodes);
+}
 document.getElementById('btn-export').addEventListener('click', exportJSON);
 document.getElementById('btn-copy').addEventListener('click', copyJSON);
 document.getElementById('btn-svg').addEventListener('click', exportSVG);

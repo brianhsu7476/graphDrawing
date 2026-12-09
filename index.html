@@ -18,6 +18,12 @@
       <label><input type="radio" name="labels" value="show" checked> 顯示名稱</label>
       <label><input type="radio" name="labels" value="dots"> 只顯示點</label>
     </div>
+    <div class="paintbar">
+      <button id="btn-paint" type="button" aria-pressed="false" title="開啟後，點邊或節點就塗上選的顏色（1–8 換色、0 清除、Esc 結束）">🖌 塗色</button>
+      <div id="palette" role="radiogroup" aria-label="塗色顏色">
+        <label class="swatch custom" title="自訂顏色"><input type="color" id="custom-color" value="#00bcd4"></label>
+      </div>
+    </div>
     <label for="input">輸入圖</label>
     <textarea id="input" spellcheck="false" placeholder="a b c ab bc"></textarea>
     <p id="status"></p>
@@ -26,6 +32,7 @@
       <button id="btn-layout" title="從目前位置開始自動排版">自動排版</button>
       <button id="btn-shuffle" title="隨機打散後重新排版">重新打散</button>
       <button id="btn-fit" title="把整張圖置中縮放到畫面內">置中</button>
+      <button id="btn-reroll" title="把 Gnp / Gnm 換成新的隨機種子，重新抽一張隨機圖">🎲 重抽</button>
     </div>
     <div class="buttons">
       <button id="btn-undo" title="復原（Ctrl+Z）" disabled>↶ 復原</button>
@@ -80,6 +87,17 @@
         <li><code>K(1..3 | 4..6)</code>：完全二分圖；多個 <code>|</code> ＝完全多分圖</li>
         <li><code>P(1..5)</code> 路徑、<code>C(1..6)</code> 環、<code>S(0, 1..5)</code> 星（第一個是中心）</li>
         <li><code>Petersen</code>：Petersen 圖（節點 0–9，外圈 0–4、內圈 5–9）；<code>Petersen(a..j)</code> 自訂 10 個名稱</li>
+        <li><code>color(red, 12 23 34)</code>：把邊 1–2、2–3、3–4 塗紅；只塗色，不會新增點或邊</li>
+        <li><code>color(blue, K(1..6))</code>：一整張圖的邊都塗藍；<code>color(green, a 1..3)</code>：單獨的點（或範圍）＝塗節點</li>
+        <li>顏色：<code>red</code> <code>blue</code> <code>green</code> <code>orange</code> <code>purple</code> <code>yellow</code> <code>teal</code> <code>pink</code> <code>gray</code> <code>black</code>、<code>#f80</code>、<code>1</code>–<code>10</code>（色號）、<code>none</code>（清除）</li>
+        <li>單獨寫的邊或點優先於整張圖；其他情況寫在後面的蓋過前面的</li>
+        <li>按「🖌 塗色」後點邊或節點就會塗色（左邊文字自動多出 <code>color(...)</code>）；1–8 換色、0 清除、Esc 結束。例：<code>K(1..6)</code> 加上 <code>color(red, K(1..6))</code>，再把部分邊點成藍色，就是 Ramsey R(3,3) 的 2-塗色</li>
+        <li><code>weight(12:5 23:3)</code>：個別幫已經有的邊（包括 <code>K(...)</code> 等產生的邊）加權重；<code>weight(K(1..4):1)</code> 整張圖一起設；<code>12:</code>（冒號後面空白）＝不要權重。規則同 <code>color</code>：單獨的邊優先於整張圖，其他後寫的蓋過前寫的</li>
+        <li>點擊產生出來的邊也能改權重，會自動寫成 <code>weight(...)</code></li>
+        <li><code>Gnp(10, 0.3)</code>：隨機圖 G(n, p)，每對點以機率 p 相連</li>
+        <li><code>Gnm(10, 15)</code>：隨機圖 G(n, m)，剛好 m 條邊</li>
+        <li>第三個參數是種子：<code>Gnp(10, 0.3, 42)</code>，同一個種子永遠是同一張圖（沒寫＝1）；按「🎲 重抽」會換新種子</li>
+        <li>節點預設是 1..n，也可以自己給：<code>Gnp(a..j, 0.5)</code>；有向圖時對有序點對抽樣</li>
       </ul>
       <ul>
         <li><code>G(x,y,z) = xy yz:2</code>：定義（自己一行）</li>
@@ -100,7 +118,7 @@
         <li><code>#</code> 後面是註解</li>
         <li>有向圖時，K / P / C / S 的邊依照寫的順序；多分圖由前一組指向後一組</li>
         <li>產生器重疊時不會出現重邊；手打的邊照舊可以重複</li>
-        <li>產生的節點和邊不能在圖上點擊修改，請改文字</li>
+        <li>產生的節點不能在圖上點擊改名，請改文字（邊的權重可以點擊修改）</li>
       </ul>
     </details>
   </aside>
