@@ -353,13 +353,39 @@ function notify(msg) {
   statusEl.textContent = msg;
 }
 
-function fitView() {
-  if (!graph.nodes.length) { view = { cx: 0, cy: 0, s: 1 }; render(); return; }
+// Centre and zoom so the whole graph fits. animate = glide there instead of jumping
+// (used after the nodes have moved by themselves, e.g. at the end of an auto layout).
+let viewAnim = null;   // requestAnimationFrame handle of a running glide
+const FIT_MS = 350;
+function fitTarget() {
+  if (!graph.nodes.length) return { cx: 0, cy: 0, s: 1 };
   const { w, h } = svgSize();
   const b = bbox(), pad = 40;
   const bw = b.x1 - b.x0 + 2 * pad, bh = b.y1 - b.y0 + 2 * pad;
-  view = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, s: Math.min(w / bw, h / bh, 2) };
-  render();
+  return { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, s: Math.min(w / bw, h / bh, 2) };
+}
+function cancelViewAnim() {
+  if (viewAnim !== null) { cancelAnimationFrame(viewAnim); viewAnim = null; save(); }
+}
+function fitView(animate = false) {
+  cancelViewAnim();
+  const to = fitTarget();
+  if (!animate) { view = to; render(); return; }
+  const from = { ...view }, t0 = performance.now();
+  const frame = () => {
+    const t = Math.min(1, (performance.now() - t0) / FIT_MS);
+    const k = 1 - Math.pow(1 - t, 3);   // ease-out
+    // zoom is interpolated in log space so it feels even whether zooming in or out
+    view = {
+      cx: from.cx + (to.cx - from.cx) * k,
+      cy: from.cy + (to.cy - from.cy) * k,
+      s: Math.exp(Math.log(from.s) + (Math.log(to.s) - Math.log(from.s)) * k),
+    };
+    render();
+    if (t < 1) viewAnim = requestAnimationFrame(frame);
+    else { viewAnim = null; view = to; render(); save(); }
+  };
+  viewAnim = requestAnimationFrame(frame);
 }
 
 // ---------- force-directed layout (Fruchterman–Reingold) ----------
@@ -455,10 +481,9 @@ function runLayout(movable = null, { iterations = 300, fitAfter = false } = {}) 
     if (i < iterations) {
       simHandle = requestAnimationFrame(step);
     } else {
-      const fit = simJob.fitAfter;
       simHandle = null;
       simJob = null;
-      if (fit) fitView();
+      fitView(true);   // the nodes moved by themselves: bring the whole graph back into view
       save();
       commitHistory();
     }
@@ -516,7 +541,7 @@ function applyText(relayout = null) {
   if (rest.length || again.length) {
     runLayout(new Set([...rest, ...again]), keptAny ? { iterations: again.length ? 300 : 150 } : { iterations: 300, fitAfter: true });
   } else {
-    if (keptAny) render(); else fitView();
+    fitView(keptAny);   // glide if there was a view to keep, else jump
     save();
     commitHistory();
   }
@@ -805,8 +830,13 @@ function flushInput() {
 
 function openEditor(wx, wy, value, placeholder, commit) {
   const { tx, ty } = screenTransform();
-  editor.style.left = `${wx * view.s + tx}px`;
-  editor.style.top = `${wy * view.s + ty}px`;
+  editor.hidden = false;   // visible first, so its size can be measured
+  // centred on the node/edge, but kept fully inside the canvas (matters on narrow phone screens)
+  const { w, h } = svgSize();
+  const hw = editor.offsetWidth / 2 + 4, hh = editor.offsetHeight / 2 + 4;
+  const clamp = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
+  editor.style.left = `${clamp(wx * view.s + tx, hw, w - hw)}px`;
+  editor.style.top = `${clamp(wy * view.s + ty, hh, h - hh)}px`;
   editor.value = value;
   editor.placeholder = placeholder;
   editor.title = '';
@@ -1084,8 +1114,51 @@ document.addEventListener('keydown', (e) => {
 
 const CLICK_SLOP = 4;   // px of movement before a press becomes a drag instead of a click
 
+// ---- two-finger pinch: zoom and pan together (touch screens) ----
+const touches = new Map();   // pointerId -> {x, y} of pointers currently down on the canvas
+let pinch = null;            // { d0, s0, w0 } while two fingers are down
+function pinchInfo() {
+  const [p, q] = [...touches.values()];
+  return { d: Math.hypot(p.x - q.x, p.y - q.y) || 1, mx: (p.x + q.x) / 2, my: (p.y + q.y) / 2 };
+}
 svg.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
+  cancelViewAnim();   // the user takes over the view
+  if (e.pointerType !== 'touch') return;
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touches.size === 2) {
+    // a second finger turns whatever the first one was doing into a pinch
+    if (drag && drag.moved && drag.type === 'node') commitHistory();
+    drag = null;
+    svg.classList.remove('panning');
+    if (editing) editor.blur();
+    try { svg.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    const { d, mx, my } = pinchInfo();
+    pinch = { d0: d, s0: view.s, w0: clientToWorld(mx, my) };
+    render();
+  }
+}, true);
+svg.addEventListener('pointermove', (e) => {
+  if (!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!pinch || touches.size < 2) return;
+  e.stopImmediatePropagation();
+  const { d, mx, my } = pinchInfo();
+  const { w, h, left, top } = svgSize();
+  view.s = Math.min(8, Math.max(0.1, pinch.s0 * d / pinch.d0));
+  // keep the world point that was between the fingers between them
+  view.cx = pinch.w0.x - (mx - left - w / 2) / view.s;
+  view.cy = pinch.w0.y - (my - top - h / 2) / view.s;
+  render();
+}, true);
+function pointerGone(e) {
+  touches.delete(e.pointerId);
+  if (pinch && touches.size < 2) { pinch = null; save(); }
+}
+svg.addEventListener('pointerup', pointerGone, true);
+svg.addEventListener('pointercancel', pointerGone, true);
+
+svg.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || pinch || touches.size > 1) return;
   // if the graph was just rebuilt from pending typing, what's under the pointer may be stale
   const stale = flushInput();
   const nodeEl = e.target.closest('[data-node]');
@@ -1143,6 +1216,7 @@ svg.addEventListener('pointercancel', endDrag);
 
 svg.addEventListener('wheel', (e) => {
   e.preventDefault();
+  cancelViewAnim();
   if (editing) editor.blur();   // the editor would no longer sit on its node/edge
   const { w, h, left, top } = svgSize();
   const before = clientToWorld(e.clientX, e.clientY);
@@ -1212,6 +1286,11 @@ document.addEventListener('drop', (e) => {
   const f = e.dataTransfer.files[0];
   if (f) importFile(f);
 });
+
+// on phones the help sections start closed so the buttons stay near the canvas
+if (window.matchMedia('(max-width: 760px)').matches) {
+  for (const d of document.querySelectorAll('#panel details')) d.open = false;
+}
 
 window.addEventListener('resize', () => {
   if (editing) editor.blur();   // the editor would no longer sit on its node/edge
