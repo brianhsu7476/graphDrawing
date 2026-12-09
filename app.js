@@ -1,0 +1,1064 @@
+'use strict';
+
+const NS = 'http://www.w3.org/2000/svg';
+const STORAGE_KEY = 'graphDrawing.state';
+const FORMAT = 'graph-drawing';
+const FORMAT_VERSION = 2;
+
+const svg = document.getElementById('canvas');
+const world = document.getElementById('world');
+const input = document.getElementById('input');
+const statusEl = document.getElementById('status');
+
+const STYLE = {
+  font: '14px system-ui, sans-serif',
+  nodeFill: '#ffffff',
+  nodeStroke: '#0969da',
+  nodeStrokeWidth: 2,
+  dragFill: '#ddf4ff',
+  edgeStroke: '#57606a',
+  edgeWidth: 2,
+  textFill: '#1f2328',
+  weightFill: '#bc4c00',
+  minRadius: 18,
+  dotRadius: 7,        // node size when names are hidden
+  dotFill: '#0969da',
+  dotDragFill: '#54aeff',
+};
+
+// ---------- state ----------
+// nodes: string[]; edges: {a, b, w}[]  (w = weight label or null; duplicates kept = multi-edges)
+let graph = parseGraph('', false);
+let directed = false;
+let showLabels = true;   // false = draw nodes as small dots without names
+const pos = new Map();                   // name -> {x, y} in world coords
+let view = { cx: 0, cy: 0, s: 1 };       // world point shown at screen center, and zoom
+let simHandle = null;
+let drag = null;
+
+// ---------- parsing ----------
+// The language itself lives in graphlang.js (parseGraph). Directed mode matters for
+// operations such as products and complements, so it is passed along.
+function parse(text) {
+  return parseGraph(text, directed);
+}
+
+// Would this name be misread if written without quotes?
+function needsQuote(n) {
+  return n === '' || /[\s,;:\->[\]()|=#]/.test(n) || n.includes('..')
+    || n === 'Petersen' || graph.defNames.has(n);
+}
+const quote = (n) => `"${n}"`;
+const nameText = (n) => (needsQuote(n) ? quote(n) : n);
+
+// Write a token back as text, keeping the style it was typed in.
+function tokenText(parts, w, short, sep, quoted = false) {
+  if (parts.length === 1) {
+    const n = parts[0];
+    // a bare 2-character token would mean an edge, so it gets quotes too
+    return needsQuote(n) || [...n].length === 2 ? quote(n) : n;
+  }
+  let body;
+  if (quoted) {
+    // a"abc" style: neighbours must not both be bare, or they would merge into one name
+    body = parts.map((p, i) => (i === 0 && !needsQuote(p) ? p : quote(p))).join('');
+  } else if (short && parts.length === 2 && parts.every((p) => [...p].length === 1 && !needsQuote(p))) {
+    body = parts.join('');
+  } else {
+    body = parts.map(nameText).join(sep);
+  }
+  return w !== null && w !== '' ? `${body}:${w}` : body;
+}
+
+// Replace token spans in the text, right to left so earlier offsets stay valid.
+function replaceSpans(text, reps) {
+  reps.sort((x, y) => y.start - x.start);
+  for (const r of reps) text = text.slice(0, r.start) + r.text + text.slice(r.end);
+  return text;
+}
+
+// ---------- geometry ----------
+const measureCtx = document.createElement('canvas').getContext('2d');
+const radiusCache = new Map();
+function radius(name) {
+  if (!showLabels) return STYLE.dotRadius;
+  if (!radiusCache.has(name)) {
+    measureCtx.font = STYLE.font;
+    const w = measureCtx.measureText(name).width;
+    radiusCache.set(name, Math.max(STYLE.minRadius, w / 2 + 9));
+  }
+  return radiusCache.get(name);
+}
+
+function svgSize() {
+  const r = svg.getBoundingClientRect();
+  return { w: r.width, h: r.height, left: r.left, top: r.top };
+}
+
+function screenTransform() {
+  const { w, h } = svgSize();
+  return { tx: w / 2 - view.cx * view.s, ty: h / 2 - view.cy * view.s };
+}
+
+function clientToWorld(clientX, clientY) {
+  const { left, top } = svgSize();
+  const { tx, ty } = screenTransform();
+  return { x: (clientX - left - tx) / view.s, y: (clientY - top - ty) / view.s };
+}
+
+function bbox() {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const n of graph.nodes) {
+    const p = pos.get(n), r = radius(n);
+    x0 = Math.min(x0, p.x - r); y0 = Math.min(y0, p.y - r);
+    x1 = Math.max(x1, p.x + r); y1 = Math.max(y1, p.y + r);
+  }
+  // leave room for self-loops and curved parallel edges
+  const extra = graph.edges.length ? 60 : 0;
+  return { x0: x0 - extra, y0: y0 - extra, x1: x1 + extra, y1: y1 + extra };
+}
+
+// ---------- rendering ----------
+function el(tag, attrs) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+
+const LOOP_SIZE = 42;      // how far a self-loop reaches out from its node
+const PARALLEL_GAP = 36;   // spacing between parallel edges
+
+function unit(dx, dy) {
+  const d = Math.hypot(dx, dy) || 1;
+  return { x: dx / d, y: dy / d };
+}
+
+// For every edge, how much to bend it (parallel edges) or which way a self-loop points.
+function edgeLayout() {
+  const groups = new Map();
+  graph.edges.forEach((e, i) => {
+    const key = e.a === e.b ? 'L\u0000' + e.a
+      : e.a < e.b ? e.a + '\u0000' + e.b : e.b + '\u0000' + e.a;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  });
+  const info = new Array(graph.edges.length);
+  for (const idx of groups.values()) {
+    const k = idx.length;
+    const first = graph.edges[idx[0]];
+    if (first.a === first.b) {
+      const angles = loopAngles(first.a, k);
+      idx.forEach((ei, j) => { info[ei] = { angle: angles[j] }; });
+    } else {
+      idx.forEach((ei, j) => { info[ei] = { offset: (j - (k - 1) / 2) * PARALLEL_GAP }; });
+    }
+  }
+  return info;
+}
+
+// Spread k self-loops of node n evenly inside the widest gap between its other edges.
+function loopAngles(n, k) {
+  const p = pos.get(n);
+  const dirs = [];
+  for (const { a, b } of graph.edges) {
+    if (a === b) continue;
+    const other = a === n ? b : b === n ? a : null;
+    if (other === null) continue;
+    const q = pos.get(other);
+    dirs.push(Math.atan2(q.y - p.y, q.x - p.x));
+  }
+  if (!dirs.length) {
+    return Array.from({ length: k }, (_, j) => -Math.PI / 2 + (j * 2 * Math.PI) / k);
+  }
+  dirs.sort((x, y) => x - y);
+  let bestStart = dirs[dirs.length - 1], bestGap = dirs[0] + 2 * Math.PI - bestStart;
+  for (let i = 1; i < dirs.length; i++) {
+    const gap = dirs[i] - dirs[i - 1];
+    if (gap > bestGap) { bestGap = gap; bestStart = dirs[i - 1]; }
+  }
+  return Array.from({ length: k }, (_, j) => bestStart + (bestGap * (j + 1)) / (k + 1));
+}
+
+// Path data + label anchor for one edge.
+function edgeGeometry(e, info) {
+  const p = pos.get(e.a), q = pos.get(e.b);
+  const rp = radius(e.a), rq = radius(e.b) + STYLE.nodeStrokeWidth / 2;
+
+  if (e.a === e.b) {
+    const t = info.angle, spread = 0.45, far = rp + LOOP_SIZE;
+    const dir = (a, r) => ({ x: p.x + Math.cos(a) * r, y: p.y + Math.sin(a) * r });
+    const s = dir(t - spread, rp), en = dir(t + spread, rq);
+    const c1 = dir(t - spread * 2, far * 1.25), c2 = dir(t + spread * 2, far * 1.25);
+    // label just outside the loop's tip (cubic Bézier at t = 0.5)
+    const tipX = (s.x + 3 * c1.x + 3 * c2.x + en.x) / 8, tipY = (s.y + 3 * c1.y + 3 * c2.y + en.y) / 8;
+    const label = { x: tipX + Math.cos(t) * 10, y: tipY + Math.sin(t) * 10 };
+    return {
+      d: `M${s.x} ${s.y} C${c1.x} ${c1.y} ${c2.x} ${c2.y} ${en.x} ${en.y}`,
+      lx: label.x, ly: label.y,
+      end: en, dir: unit(en.x - c2.x, en.y - c2.y),
+    };
+  }
+
+  // bend relative to a canonical direction so a->b and b->a curve to opposite sides
+  const [lo, hi] = e.a < e.b ? [p, q] : [q, p];
+  const n = unit(-(hi.y - lo.y), hi.x - lo.x);
+  const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
+  const cx = mx + n.x * info.offset * 2, cy = my + n.y * info.offset * 2;
+  const us = unit(cx - p.x, cy - p.y), ue = unit(cx - q.x, cy - q.y);
+  const sx = p.x + us.x * rp, sy = p.y + us.y * rp;
+  const ex = q.x + ue.x * rq, ey = q.y + ue.y * rq;
+  const d = info.offset === 0
+    ? `M${sx} ${sy} L${ex} ${ey}`
+    : `M${sx} ${sy} Q${cx} ${cy} ${ex} ${ey}`;
+  // label at the point on the curve at t = 0.5; arrow follows the tangent at the end
+  return {
+    d,
+    lx: 0.25 * sx + 0.5 * cx + 0.25 * ex, ly: 0.25 * sy + 0.5 * cy + 0.25 * ey,
+    end: { x: ex, y: ey },
+    dir: info.offset === 0 ? unit(ex - sx, ey - sy) : unit(ex - cx, ey - cy),
+  };
+}
+
+const FONT_FAMILY = 'system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif';
+
+// Text centred on (x, y). The baseline is shifted by hand (≈0.35em puts the middle of
+// digits and lowercase letters on y) instead of using dominant-baseline, which many
+// SVG viewers ignore. The white halo is a separate copy behind the text instead of
+// paint-order, which many viewers also ignore (they'd paint the halo over the text).
+function centeredText(x, y, str, size, fill, halo) {
+  const common = {
+    x, y: y + size * 0.35, 'text-anchor': 'middle',
+    'font-family': FONT_FAMILY, 'font-size': size,
+  };
+  const t = el('text', { ...common, fill });
+  t.textContent = str;
+  if (!halo) return t;
+  const g = el('g', {});
+  const h = el('text', { ...common, fill: '#ffffff', stroke: '#ffffff', 'stroke-width': 4, 'stroke-linejoin': 'round' });
+  h.textContent = str;
+  g.appendChild(h);
+  g.appendChild(t);
+  return g;
+}
+
+// Arrowhead as a plain triangle with its tip at `tip`, pointing along `dir`.
+function arrowHead(tip, dir, interactive) {
+  const L = 11, W = 5;
+  const bx = tip.x - dir.x * L, by = tip.y - dir.y * L;
+  const nx = -dir.y * W, ny = dir.x * W;
+  const attrs = { points: `${tip.x},${tip.y} ${bx + nx},${by + ny} ${bx - nx},${by - ny}`, fill: STYLE.edgeStroke };
+  if (interactive) attrs.class = 'edge-arrow';
+  return el('polygon', attrs);
+}
+
+// interactive = on-screen (adds click targets); false for SVG export
+function buildScene(interactive = true) {
+  // Only basic SVG is used here (no markers, dominant-baseline or paint-order) so the
+  // exported file looks the same in every viewer, not just in browsers.
+  const frag = document.createDocumentFragment();
+
+  const edgeLayer = el('g', {});
+  const labelLayer = el('g', {});
+  const nodeLayer = el('g', {});
+
+  const info = edgeLayout();
+  graph.edges.forEach((e, i) => {
+    const geo = edgeGeometry(e, info[i]);
+    const attrs = {
+      d: geo.d, fill: 'none', stroke: STYLE.edgeStroke,
+      'stroke-width': STYLE.edgeWidth, 'stroke-linecap': 'round',
+    };
+    const g = el('g', interactive ? { 'data-edge': i } : {});
+    g.appendChild(el('path', interactive ? { ...attrs, class: 'edge-line' } : attrs));
+    if (directed) g.appendChild(arrowHead(geo.end, geo.dir, interactive));
+    // wide invisible stroke so thin edges are easy to click
+    if (interactive) g.appendChild(el('path', { d: geo.d, fill: 'none', stroke: 'transparent', 'stroke-width': 14 }));
+    edgeLayer.appendChild(g);
+
+    if (e.w !== null) {
+      const t = centeredText(geo.lx, geo.ly, e.w, 13, STYLE.weightFill, true);
+      if (interactive) t.setAttribute('data-edge', i);
+      labelLayer.appendChild(t);
+    }
+  });
+
+  for (const n of graph.nodes) {
+    const p = pos.get(n);
+    const g = el('g', interactive ? { 'data-node': n } : {});
+    const dragging = drag && drag.type === 'node' && drag.name === n;
+    if (showLabels) {
+      g.appendChild(el('circle', {
+        cx: p.x, cy: p.y, r: radius(n),
+        fill: dragging ? STYLE.dragFill : STYLE.nodeFill,
+        stroke: STYLE.nodeStroke, 'stroke-width': STYLE.nodeStrokeWidth,
+      }));
+      g.appendChild(centeredText(p.x, p.y, n, 14, STYLE.textFill, false));
+    } else {
+      const dot = { cx: p.x, cy: p.y, r: radius(n), fill: dragging ? STYLE.dotDragFill : STYLE.dotFill };
+      if (interactive) {
+        dot.class = 'dot';
+        // the name on hover, and a larger invisible target so small dots are easy to grab
+        const title = el('title', {});
+        title.textContent = n;
+        g.appendChild(title);
+        g.appendChild(el('circle', { cx: p.x, cy: p.y, r: 12, fill: 'transparent', class: 'hit' }));
+      }
+      g.appendChild(el('circle', dot));
+    }
+    nodeLayer.appendChild(g);
+  }
+
+  frag.appendChild(edgeLayer);
+  frag.appendChild(nodeLayer);
+  frag.appendChild(labelLayer);
+  return frag;
+}
+
+function render() {
+  const { tx, ty } = screenTransform();
+  world.setAttribute('transform', `translate(${tx} ${ty}) scale(${view.s})`);
+  world.replaceChildren(buildScene());
+  showStatus();
+  updateUndoButtons();
+}
+
+function showStatus() {
+  const count = `${graph.nodes.length} 個節點，${graph.edges.length} 條邊`;
+  const errs = graph.errors;
+  statusEl.classList.toggle('error', errs.length > 0);
+  if (!errs.length) { statusEl.textContent = count; statusEl.title = ''; return; }
+  const more = errs.length > 1 ? `（還有 ${errs.length - 1} 個錯誤）` : '';
+  statusEl.textContent = `⚠ 第 ${errs[0].line} 行：${errs[0].msg}${more}\n${count}`;
+  statusEl.title = errs.map((e) => `第 ${e.line} 行：${e.msg}`).join('\n');
+}
+
+// A message that stays until the next change (render() would overwrite a plain status).
+function info(msg) {
+  statusEl.classList.remove('error');
+  statusEl.textContent = msg;
+}
+
+function notify(msg) {
+  statusEl.classList.add('error');
+  statusEl.textContent = msg;
+}
+
+function fitView() {
+  if (!graph.nodes.length) { view = { cx: 0, cy: 0, s: 1 }; render(); return; }
+  const { w, h } = svgSize();
+  const b = bbox(), pad = 40;
+  const bw = b.x1 - b.x0 + 2 * pad, bh = b.y1 - b.y0 + 2 * pad;
+  view = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, s: Math.min(w / bw, h / bh, 2) };
+  render();
+}
+
+// ---------- force-directed layout (Fruchterman–Reingold) ----------
+let simJob = null;   // { movable, fitAfter } of the layout currently animating
+
+function stopLayout() {
+  if (simHandle !== null) { cancelAnimationFrame(simHandle); simHandle = null; }
+  simJob = null;
+}
+
+/**
+ * Animate a force layout.
+ * @param {Set<string>|null} movable  nodes allowed to move (null = all)
+ * @param {object} opts { iterations, fitAfter }
+ */
+function runLayout(movable = null, { iterations = 300, fitAfter = false } = {}) {
+  // If a layout is still running, merge it in so its nodes aren't left half-placed.
+  if (simHandle !== null && simJob) {
+    movable = movable === null || simJob.movable === null
+      ? null : new Set([...simJob.movable, ...movable]);
+    fitAfter = fitAfter || simJob.fitAfter;
+    iterations = Math.max(iterations, 300);
+  }
+  stopLayout();
+  if (!graph.nodes.length) { render(); return; }
+  simJob = { movable, fitAfter };
+
+  const k = 110;           // ideal edge length
+  const gravity = 0.5;
+  let i = 0;
+
+  const step = () => {
+    // Re-read the graph every frame: the text may change (or a node be renamed) mid-animation.
+    const names = graph.nodes;
+    if (!names.length) { simHandle = null; simJob = null; render(); return; }
+    movable = simJob.movable;
+    const pairs = new Map();
+    for (const { a, b } of graph.edges) {
+      if (a !== b) pairs.set(a < b ? a + '\u0000' + b : b + '\u0000' + a, [a, b]);
+    }
+    for (let rep = 0; rep < 4 && i < iterations; rep++, i++) {
+      const temp = Math.max(1, k * (1 - i / iterations));
+      const disp = new Map(names.map((n) => [n, { x: 0, y: 0 }]));
+
+      // repulsion between every pair
+      for (let a = 0; a < names.length; a++) {
+        for (let b = a + 1; b < names.length; b++) {
+          const p = pos.get(names[a]), q = pos.get(names[b]);
+          let dx = p.x - q.x, dy = p.y - q.y;
+          let d = Math.hypot(dx, dy);
+          if (d < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d = Math.hypot(dx, dy); }
+          const f = (k * k) / d;
+          const da = disp.get(names[a]), db = disp.get(names[b]);
+          da.x += (dx / d) * f; da.y += (dy / d) * f;
+          db.x -= (dx / d) * f; db.y -= (dy / d) * f;
+        }
+      }
+
+      // attraction along edges (each connected pair counts once, even with parallel edges)
+      for (const [a, b] of pairs.values()) {
+        const p = pos.get(a), q = pos.get(b);
+        const dx = p.x - q.x, dy = p.y - q.y;
+        const d = Math.max(0.01, Math.hypot(dx, dy));
+        const f = (d * d) / k;
+        const da = disp.get(a), db = disp.get(b);
+        da.x -= (dx / d) * f; da.y -= (dy / d) * f;
+        db.x += (dx / d) * f; db.y += (dy / d) * f;
+      }
+
+      // gravity toward the centroid keeps disconnected parts together
+      let cx = 0, cy = 0;
+      for (const n of names) { cx += pos.get(n).x; cy += pos.get(n).y; }
+      cx /= names.length; cy /= names.length;
+
+      for (const n of names) {
+        if (movable && !movable.has(n)) continue;
+        if (drag && drag.type === 'node' && drag.name === n) continue;
+        const p = pos.get(n), dv = disp.get(n);
+        // quadratic pull: weak near the centre (doesn't squash clusters),
+        // strong far away (isolated nodes don't drift off)
+        const gd = Math.hypot(p.x - cx, p.y - cy);
+        dv.x -= (p.x - cx) * gd * gravity / k;
+        dv.y -= (p.y - cy) * gd * gravity / k;
+        const len = Math.hypot(dv.x, dv.y);
+        if (len > 0) {
+          const m = Math.min(len, temp);
+          p.x += (dv.x / len) * m;
+          p.y += (dv.y / len) * m;
+        }
+      }
+    }
+    render();
+    if (i < iterations) {
+      simHandle = requestAnimationFrame(step);
+    } else {
+      const fit = simJob.fitAfter;
+      simHandle = null;
+      simJob = null;
+      if (fit) fitView();
+      save();
+      commitHistory();
+    }
+  };
+  simHandle = requestAnimationFrame(step);
+}
+
+// Give positions to nodes that don't have one yet: near their placed neighbours.
+function placeNewNodes(newNodes) {
+  const adj = new Map(graph.nodes.map((n) => [n, []]));
+  for (const { a, b } of graph.edges) { adj.get(a).push(b); adj.get(b).push(a); }
+
+  let cx = view.cx, cy = view.cy;
+  const placed = graph.nodes.filter((n) => pos.has(n));
+  if (placed.length) {
+    cx = placed.reduce((s, n) => s + pos.get(n).x, 0) / placed.length;
+    cy = placed.reduce((s, n) => s + pos.get(n).y, 0) / placed.length;
+  }
+
+  for (const n of newNodes) {
+    const nb = adj.get(n).filter((m) => pos.has(m));
+    let x = cx, y = cy, spread = 150;
+    if (nb.length) {
+      x = nb.reduce((s, m) => s + pos.get(m).x, 0) / nb.length;
+      y = nb.reduce((s, m) => s + pos.get(m).y, 0) / nb.length;
+      spread = 60;
+    }
+    const ang = Math.random() * Math.PI * 2;
+    pos.set(n, { x: x + Math.cos(ang) * spread, y: y + Math.sin(ang) * spread });
+  }
+}
+
+// ---------- text -> graph ----------
+function applyText() {
+  appliedText = input.value;
+  const next = parse(input.value);
+  const nextSet = new Set(next.nodes);
+
+  for (const n of [...pos.keys()]) if (!nextSet.has(n)) pos.delete(n);
+  graph = next;
+
+  const fresh = graph.nodes.filter((n) => !pos.has(n));
+  if (!fresh.length) { render(); save(); commitHistory(); return; }
+
+  const keptAny = fresh.length < graph.nodes.length;
+  const pinned = placeHinted(fresh);       // e.g. Petersen in its classic shape; the layout leaves these alone
+  const rest = fresh.filter((n) => !pinned.has(n));
+  placeNewNodes(rest);
+  if (rest.length) {
+    runLayout(new Set(rest), keptAny ? { iterations: 150 } : { iterations: 300, fitAfter: true });
+  } else {
+    if (keptAny) render(); else fitView();
+    save();
+    commitHistory();
+  }
+}
+
+const HINT_RADIUS = 150;   // px, outer radius of a hinted drawing
+const HINT_GAP = 80;
+
+// Place new nodes that come with a suggested drawing (parseGraph's hints), one group next to
+// another, to the right of what is already on the canvas. Returns the names placed.
+function placeHinted(fresh) {
+  const placed = new Set();
+  if (!graph.hints.size) return placed;
+  const freshSet = new Set(fresh);
+  const groups = new Map();
+  for (const [n, h] of graph.hints) {
+    if (!groups.has(h.group)) groups.set(h.group, []);
+    groups.get(h.group).push(n);
+  }
+  const existing = graph.nodes.filter((n) => pos.has(n));
+  let right = null;        // x where the next group may start
+  let cy = view.cy;
+  if (existing.length) {
+    right = Math.max(...existing.map((n) => pos.get(n).x + radius(n))) + HINT_GAP;
+    cy = existing.reduce((s, n) => s + pos.get(n).y, 0) / existing.length;
+  }
+  for (const names of groups.values()) {
+    if (!names.every((n) => freshSet.has(n) && !placed.has(n))) continue;   // keep what is already drawn
+    const R = HINT_RADIUS * (graph.hints.get(names[0]).scale || 1);
+    const cx = right === null ? view.cx : right + R;
+    for (const n of names) {
+      const h = graph.hints.get(n);
+      pos.set(n, { x: cx + h.x * R, y: cy + h.y * R });
+      placed.add(n);
+    }
+    right = cx + R + HINT_GAP;
+  }
+  return placed;
+}
+
+// ---------- persistence / import / export ----------
+function snapshot() {
+  const nodes = {};
+  for (const n of graph.nodes) { const p = pos.get(n); nodes[n] = { x: p.x, y: p.y }; }
+  return {
+    format: FORMAT,
+    version: FORMAT_VERSION,
+    directed,
+    labels: showLabels,
+    text: input.value,
+    nodes,
+    view: { ...view },
+  };
+}
+
+function loadSnapshot(data) {
+  if (!data || data.format !== FORMAT || typeof data.text !== 'string') {
+    throw new Error('不是有效的 graph-drawing JSON 檔');
+  }
+  stopLayout();
+  setDirected(data.directed === true);
+  setLabels(data.labels !== false);   // files from before this option show names
+  input.value = data.text;
+  appliedText = data.text;
+  graph = parse(data.text);
+  pos.clear();
+  const nodes = data.nodes || {};
+  for (const n of graph.nodes) {
+    const p = nodes[n];
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) pos.set(n, { x: p.x, y: p.y });
+  }
+  if (data.view && [data.view.cx, data.view.cy, data.view.s].every(Number.isFinite) && data.view.s > 0) {
+    view = { cx: data.view.cx, cy: data.view.cy, s: data.view.s };
+  }
+  const missing = graph.nodes.filter((n) => !pos.has(n));
+  if (missing.length) {
+    placeNewNodes(missing);
+    runLayout(new Set(missing), { iterations: 150 });
+  } else {
+    render();
+    commitHistory();
+  }
+  save();
+}
+
+// ---------- undo / redo ----------
+// undoStack[index] is the last settled state. A change in progress (typing not yet applied,
+// a layout still animating) is "dirty": undo first cancels it by going back to undoStack[index].
+const HISTORY_LIMIT = 200;
+const undoStack = [];
+let historyIndex = -1;
+let appliedText = '';   // the text the current graph was built from
+
+function captureState() {
+  return {
+    text: appliedText,
+    directed,
+    labels: showLabels,
+    nodes: graph.nodes.map((n) => [n, pos.get(n).x, pos.get(n).y]),
+  };
+}
+const stateKey = (st) => JSON.stringify(st);
+
+function commitHistory() {
+  if (simHandle !== null) return;   // a layout is animating; it records the step when it finishes
+  const st = captureState();
+  if (historyIndex >= 0 && stateKey(st) === stateKey(undoStack[historyIndex])) { updateUndoButtons(); return; }
+  undoStack.splice(historyIndex + 1);          // a new change drops the redo branch
+  undoStack.push(st);
+  if (undoStack.length > HISTORY_LIMIT) undoStack.shift();
+  historyIndex = undoStack.length - 1;
+  updateUndoButtons();
+}
+
+function isDirty() {
+  if (historyIndex < 0) return false;
+  return inputTimer !== null || simHandle !== null || input.value !== appliedText
+    || stateKey(captureState()) !== stateKey(undoStack[historyIndex]);
+}
+
+function restoreState(st) {
+  if (editing) closeEditor();
+  stopLayout();
+  clearTimeout(inputTimer);
+  inputTimer = null;
+  // keep the caret roughly where it was if the user is in the textarea
+  const caret = Math.min(input.selectionStart, st.text.length);
+  setDirected(st.directed);
+  setLabels(st.labels !== false);
+  input.value = st.text;
+  if (document.activeElement === input) input.setSelectionRange(caret, caret);
+  appliedText = st.text;
+  graph = parse(st.text);
+  pos.clear();
+  for (const [n, x, y] of st.nodes) pos.set(n, { x, y });
+  const missing = graph.nodes.filter((n) => !pos.has(n));
+  if (missing.length) placeNewNodes(missing);   // shouldn't happen; just in case
+  render();
+  save();
+}
+
+function undo() {
+  if (drag || historyIndex < 0) return;
+  if (isDirty()) restoreState(undoStack[historyIndex]);
+  else if (historyIndex > 0) restoreState(undoStack[--historyIndex]);
+  updateUndoButtons();
+}
+
+function redo() {
+  if (drag || historyIndex < 0 || isDirty() || historyIndex >= undoStack.length - 1) return;
+  restoreState(undoStack[++historyIndex]);
+  updateUndoButtons();
+}
+
+const undoBtn = document.getElementById('btn-undo');
+const redoBtn = document.getElementById('btn-redo');
+function updateUndoButtons() {
+  undoBtn.disabled = !(historyIndex > 0 || inputTimer !== null || simHandle !== null);
+  redoBtn.disabled = !(historyIndex < undoStack.length - 1);
+}
+
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot())); } catch (_) { /* ignore */ }
+  }, 150);
+}
+
+function download(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Same JSON as 匯出 JSON, onto the clipboard instead of into a file.
+async function copyJSON() {
+  const text = JSON.stringify(snapshot(), null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    // older browsers / no clipboard permission: copy through a hidden text box
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) { notify('複製失敗，請改用「匯出 JSON」'); return; }
+  }
+  info('已複製 JSON。之後點一下畫布再按 Ctrl+V 就能貼上匯入');
+}
+
+// Ctrl+V of a graph-drawing JSON anywhere except the text boxes imports it.
+document.addEventListener('paste', (e) => {
+  if (e.target === input || e.target === editor) return;   // normal pasting there
+  const text = e.clipboardData && e.clipboardData.getData('text');
+  if (!text) return;
+  let data;
+  try { data = JSON.parse(text); } catch (_) { return; }
+  if (!data || data.format !== FORMAT) return;
+  e.preventDefault();
+  try {
+    loadSnapshot(data);
+    info('已從剪貼簿匯入');
+  } catch (err) {
+    notify('匯入失敗：' + err.message);
+  }
+});
+
+function exportJSON() {
+  download('graph.json', JSON.stringify(snapshot(), null, 2), 'application/json');
+}
+
+function exportSVG() {
+  if (!graph.nodes.length) return;
+  download('graph.svg', svgString(), 'image/svg+xml');
+}
+
+// PNG = the exported SVG drawn onto a canvas, so both files always look the same.
+const PNG_SCALE = 2;          // 2x pixels so it stays sharp on high-DPI screens and in slides
+const PNG_MAX_SIDE = 8192;    // stay well under browser canvas limits for huge graphs
+
+function exportPNG() {
+  if (!graph.nodes.length) return;
+  const b = bbox(), pad = 20;
+  const w = b.x1 - b.x0 + 2 * pad, h = b.y1 - b.y0 + 2 * pad;
+  const scale = Math.min(PNG_SCALE, PNG_MAX_SIDE / Math.max(w, h));
+  const svgText = svgString();
+
+  const img = new Image();
+  img.onload = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (blob) download('graph.png', blob, 'image/png');
+      else statusEl.textContent = '匯出 PNG 失敗';
+    }, 'image/png');
+  };
+  img.onerror = () => { statusEl.textContent = '匯出 PNG 失敗'; };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
+}
+
+function svgString() {
+  const b = bbox(), pad = 20;
+  const w = b.x1 - b.x0 + 2 * pad, h = b.y1 - b.y0 + 2 * pad;
+  const out = el('svg', {
+    xmlns: NS, width: Math.ceil(w), height: Math.ceil(h),
+    viewBox: `${b.x0 - pad} ${b.y0 - pad} ${w} ${h}`,
+  });
+  out.appendChild(el('rect', { x: b.x0 - pad, y: b.y0 - pad, width: w, height: h, fill: '#ffffff' }));
+  out.appendChild(buildScene(false));
+  return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(out);
+}
+
+function importFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try { loadSnapshot(JSON.parse(reader.result)); }
+    catch (err) { statusEl.textContent = '匯入失敗：' + err.message; }
+  };
+  reader.readAsText(file);
+}
+
+// ---------- editing from the canvas (rewrites the text, which stays the source of truth) ----------
+const editor = document.getElementById('editor');
+let editing = null;   // { commit(value) -> error message or null }
+
+// Apply text typed in the last 250 ms now, so the graph matches the textarea. Returns true if it did.
+function flushInput() {
+  if (inputTimer === null) return false;
+  clearTimeout(inputTimer);
+  inputTimer = null;
+  applyText();
+  return true;
+}
+
+function openEditor(wx, wy, value, placeholder, commit) {
+  const { tx, ty } = screenTransform();
+  editor.style.left = `${wx * view.s + tx}px`;
+  editor.style.top = `${wy * view.s + ty}px`;
+  editor.value = value;
+  editor.placeholder = placeholder;
+  editor.title = '';
+  editor.classList.remove('invalid');
+  editor.hidden = false;
+  editing = { commit };
+  editor.focus();
+  editor.select();
+}
+
+function closeEditor() {
+  editing = null;
+  editor.hidden = true;
+}
+
+// Returns true when the edit was applied (or there was nothing to apply).
+function commitEditor() {
+  if (!editing) return true;
+  const err = editing.commit(editor.value.trim());
+  if (err) {
+    editor.classList.add('invalid');
+    editor.title = err;
+    statusEl.textContent = err;
+    return false;
+  }
+  closeEditor();
+  return true;
+}
+
+editor.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;   // let the IME finish (e.g. 注音 / 倉頡 input)
+  if (e.key === 'Enter') { e.preventDefault(); commitEditor(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeEditor(); render(); }
+});
+editor.addEventListener('blur', () => {
+  // clicking elsewhere: apply if valid, otherwise discard (the error stays in the status line)
+  if (editing && !commitEditor()) {
+    const msg = statusEl.textContent;
+    closeEditor();
+    render();
+    statusEl.textContent = msg;
+  }
+});
+
+// Any name works now: names that would be misread are written back with quotes.
+function validateName(v) {
+  if (!v) return '名稱不能是空的';
+  if (v.includes('"')) return '名稱不能包含引號 "';
+  return null;
+}
+
+function editNode(name) {
+  if (graph.generated.has(name)) {
+    notify(`「${name}」是由範圍、定義或運算產生的節點，請直接改左邊的文字`);
+    return;
+  }
+  const p = pos.get(name);
+  openEditor(p.x, p.y, name, '節點名稱', (v) => {
+    if (v === name) return null;
+    const err = validateName(v);
+    if (err) return err;
+    if (graph.nodes.includes(v)) return `節點「${v}」已經存在`;
+    renameNode(name, v);
+    return null;
+  });
+}
+
+function editEdge(i) {
+  const e = graph.edges[i];
+  if (e.tok === null) {
+    notify('這條邊是由 K(...)、定義或運算產生的，不能單獨改權重；可以另外寫一條有權重的邊');
+    return;
+  }
+  const geo = edgeGeometry(e, edgeLayout()[i]);
+  openEditor(geo.lx, geo.ly, e.w ?? '', '權重（留空＝無）', (v) => {
+    if (/[\s,;#()[\]"]/.test(v)) return '權重不能包含空白或 , ; # ( ) [ ] "';
+    setEdgeWeight(i, v === '' ? null : v);
+    return null;
+  });
+}
+
+function renameNode(oldName, newName) {
+  const { tokens, spans } = parse(input.value);
+  const reps = [];
+  // directly typed tokens such as  ab  a-b:3  [xy]
+  for (const tk of tokens) {
+    if (!tk.parts.includes(oldName)) continue;
+    const parts = tk.parts.map((p) => (p === oldName ? newName : p));
+    reps.push({ start: tk.start, end: tk.end, text: tokenText(parts, tk.w, tk.short, tk.sep, tk.quoted) });
+  }
+  // names typed as arguments, e.g. the a in K(a,b,c) or G(a,b)
+  for (const sp of spans.get(oldName) || []) reps.push({ start: sp.start, end: sp.end, text: nameText(newName) });
+  // the node keeps its position under the new name
+  pos.set(newName, pos.get(oldName));
+  pos.delete(oldName);
+  if (simJob && simJob.movable && simJob.movable.delete(oldName)) simJob.movable.add(newName);
+  input.value = replaceSpans(input.value, reps);
+  applyText();
+}
+
+function setEdgeWeight(i, w) {
+  const g = parse(input.value);
+  const e = g.edges[i];
+  if (e.w === w) return;
+  const tk = g.tokens[e.tok];
+  let text;
+  if (tk.parts.length === 2) {
+    text = tokenText(tk.parts, w, tk.short, tk.sep, tk.quoted);
+  } else {
+    // a path like a-b-c:4 shares one weight; split it so only this link changes
+    text = tk.parts.slice(0, -1)
+      .map((p, j) => tokenText([p, tk.parts[j + 1]], j === e.seg ? w : tk.w, false, tk.sep))
+      .join(' ');
+  }
+  input.value = replaceSpans(input.value, [{ start: tk.start, end: tk.end, text }]);
+  applyText();
+}
+
+// ---------- interaction ----------
+const CLICK_SLOP = 4;   // px of movement before a press becomes a drag instead of a click
+
+svg.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  // if the graph was just rebuilt from pending typing, what's under the pointer may be stale
+  const stale = flushInput();
+  const nodeEl = e.target.closest('[data-node]');
+  const edgeEl = e.target.closest('[data-edge]');
+  try { svg.setPointerCapture(e.pointerId); } catch (_) { /* synthetic or already-released pointer */ }
+  const base = { sx: e.clientX, sy: e.clientY, moved: false, stale };
+  if (nodeEl && pos.has(nodeEl.getAttribute('data-node'))) {
+    const name = nodeEl.getAttribute('data-node');
+    const w = clientToWorld(e.clientX, e.clientY);
+    const p = pos.get(name);
+    drag = { ...base, type: 'node', name, ox: w.x - p.x, oy: w.y - p.y };
+    render();
+  } else {
+    const edge = edgeEl ? Number(edgeEl.getAttribute('data-edge')) : null;
+    drag = { ...base, type: 'pan', edge, cx: view.cx, cy: view.cy };
+  }
+});
+
+svg.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (!drag.moved) {
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < CLICK_SLOP) return;
+    drag.moved = true;
+    if (drag.type === 'pan') svg.classList.add('panning');
+  }
+  if (drag.type === 'node') {
+    const w = clientToWorld(e.clientX, e.clientY);
+    pos.set(drag.name, { x: w.x - drag.ox, y: w.y - drag.oy });
+  } else {
+    view.cx = drag.cx - (e.clientX - drag.sx) / view.s;
+    view.cy = drag.cy - (e.clientY - drag.sy) / view.s;
+  }
+  render();
+});
+
+function endDrag(e) {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  svg.classList.remove('panning');
+  render();
+  if (d.moved) { save(); if (d.type === 'node') commitHistory(); return; }
+  if (e.type !== 'pointerup' || d.stale) return;
+  // a click, not a drag
+  if (d.type === 'node') editNode(d.name);
+  else if (d.edge !== null && d.edge < graph.edges.length) editEdge(d.edge);
+}
+svg.addEventListener('pointerup', endDrag);
+svg.addEventListener('pointercancel', endDrag);
+
+svg.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (editing) editor.blur();   // the editor would no longer sit on its node/edge
+  const { w, h, left, top } = svgSize();
+  const before = clientToWorld(e.clientX, e.clientY);
+  const factor = Math.exp(-e.deltaY * 0.0015);
+  view.s = Math.min(8, Math.max(0.1, view.s * factor));
+  // keep the world point under the cursor fixed
+  view.cx = before.x - (e.clientX - left - w / 2) / view.s;
+  view.cy = before.y - (e.clientY - top - h / 2) / view.s;
+  render();
+  save();
+}, { passive: false });
+
+let inputTimer = null;
+input.addEventListener('input', () => {
+  clearTimeout(inputTimer);
+  inputTimer = setTimeout(() => { inputTimer = null; applyText(); }, 250);
+  updateUndoButtons();
+});
+
+document.getElementById('btn-layout').addEventListener('click', () => runLayout(null, { fitAfter: true }));
+document.getElementById('btn-shuffle').addEventListener('click', () => {
+  const r = 50 * Math.sqrt(graph.nodes.length + 1);
+  for (const n of graph.nodes) pos.set(n, { x: (Math.random() - 0.5) * r, y: (Math.random() - 0.5) * r });
+  runLayout(null, { iterations: 400, fitAfter: true });
+});
+document.getElementById('btn-fit').addEventListener('click', () => { fitView(); save(); });
+document.getElementById('btn-export').addEventListener('click', exportJSON);
+document.getElementById('btn-copy').addEventListener('click', copyJSON);
+document.getElementById('btn-svg').addEventListener('click', exportSVG);
+document.getElementById('btn-png').addEventListener('click', exportPNG);
+
+const fileInput = document.getElementById('file');
+document.getElementById('btn-import').addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => {
+  if (fileInput.files[0]) importFile(fileInput.files[0]);
+  fileInput.value = '';
+});
+
+// drag & drop a JSON file anywhere on the page
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (f) importFile(f);
+});
+
+window.addEventListener('resize', () => {
+  if (editing) editor.blur();   // the editor would no longer sit on its node/edge
+  render();
+});
+
+const kindRadios = document.querySelectorAll('input[name="kind"]');
+function setDirected(value) {
+  directed = value;
+  for (const r of kindRadios) r.checked = (r.value === 'directed') === value;
+}
+for (const r of kindRadios) {
+  r.addEventListener('change', () => {
+    // products and complements depend on direction, so rebuild the graph from the text
+    if (r.checked) { directed = r.value === 'directed'; applyText(); }
+  });
+}
+
+const labelRadios = document.querySelectorAll('input[name="labels"]');
+function setLabels(value) {
+  showLabels = value;
+  for (const r of labelRadios) r.checked = (r.value === 'show') === value;
+}
+for (const r of labelRadios) {
+  r.addEventListener('change', () => {
+    if (r.checked) { showLabels = r.value === 'show'; render(); save(); commitHistory(); }
+  });
+}
+
+undoBtn.addEventListener('click', undo);
+redoBtn.addEventListener('click', redo);
+
+// Ctrl+Z / Cmd+Z undo; Ctrl+Shift+Z, Cmd+Shift+Z or Ctrl+Y redo.
+// Also inside the text box, so typing and canvas edits share one history.
+// The inline name/weight editor keeps the browser's own undo for its text.
+document.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey) || e.target === editor) return;
+  const k = e.key.toLowerCase();
+  if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+  else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); redo(); }
+});
+
+// ---------- startup ----------
+(function init() {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) { loadSnapshot(JSON.parse(saved)); return; }
+  } catch (_) { /* fall through to default */ }
+  input.value = 'a b c ab bc';
+  applyText();
+})();

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Graph Drawing</title>
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside id="panel">
+    <h1><img src="favicon.png" alt="" class="logo">Graph Drawing</h1>
+    <div class="segmented" role="radiogroup" aria-label="圖的種類">
+      <label><input type="radio" name="kind" value="undirected" checked> 無向圖</label>
+      <label><input type="radio" name="kind" value="directed"> 有向圖</label>
+    </div>
+    <div class="segmented" role="radiogroup" aria-label="節點顯示方式">
+      <label><input type="radio" name="labels" value="show" checked> 顯示名稱</label>
+      <label><input type="radio" name="labels" value="dots"> 只顯示點</label>
+    </div>
+    <label for="input">輸入圖</label>
+    <textarea id="input" spellcheck="false" placeholder="a b c ab bc"></textarea>
+    <p id="status"></p>
+
+    <div class="buttons">
+      <button id="btn-layout" title="從目前位置開始自動排版">自動排版</button>
+      <button id="btn-shuffle" title="隨機打散後重新排版">重新打散</button>
+      <button id="btn-fit" title="把整張圖置中縮放到畫面內">置中</button>
+    </div>
+    <div class="buttons">
+      <button id="btn-undo" title="復原（Ctrl+Z）" disabled>↶ 復原</button>
+      <button id="btn-redo" title="重做（Ctrl+Shift+Z 或 Ctrl+Y）" disabled>↷ 重做</button>
+    </div>
+    <div class="buttons">
+      <button id="btn-export">匯出 JSON</button>
+      <button id="btn-copy" title="把 JSON 複製到剪貼簿；在畫布上按 Ctrl+V 可以貼上匯入">複製 JSON</button>
+      <button id="btn-import">匯入 JSON</button>
+    </div>
+    <div class="buttons">
+      <button id="btn-svg">匯出 SVG</button>
+      <button id="btn-png">匯出 PNG</button>
+    </div>
+    <input type="file" id="file" accept=".json,application/json" hidden>
+
+    <details open>
+      <summary>語法說明</summary>
+      <ul>
+        <li>用空白、逗號或換行分隔。</li>
+        <li><code>a</code>：單一字元 → 節點 a</li>
+        <li><code>ab</code>：兩個字元 → 邊 a–b（自動建立節點）</li>
+        <li><code>u-v</code>、<code>u->v</code>、<code>u>v</code>：邊 u–v，名稱可多字元</li>
+        <li><code>a-b-c</code>：路徑 a–b、b–c</li>
+        <li><code>node1</code>：三字元以上且沒有 <code>-</code> → 節點</li>
+        <li><code>"abc"</code>：引號內就是一個點的名稱，可以有空白、<code>-</code>、<code>:</code> 等，例如 <code>"node one"</code></li>
+        <li><code>a"abc"</code>：邊 a–abc；有引號時，引號內、以及引號外連在一起的字各是一個點，相鄰的點相連：<code>"x""y"</code>、<code>node1"x"</code>、<code>"a"b"c"</code>（路徑）</li>
+        <li><code>"xy"</code> 或 <code>[xy]</code>：名稱剛好兩個字元的單獨節點</li>
+        <li>引號也可以用在 <code>u-v</code>、<code>K(...)</code> 等任何寫名稱的地方：<code>"u v"-w:3</code></li>
+        <li><code>aa</code>：自環</li>
+        <li><code>ab:5</code>、<code>u-v:3.2</code>：邊權（冒號後面任意文字）</li>
+        <li>同一條邊寫兩次 → 重邊，例如 <code>ab:1 ab:2</code></li>
+        <li>有向圖時 <code>ab</code> 表示 a → b</li>
+      </ul>
+      <ul>
+        <li>點擊節點：改名稱（左邊文字會一起改）</li>
+        <li>點擊邊或權重：改權重，留空＝刪除權重</li>
+        <li>Enter 確定、Esc 取消</li>
+        <li>Ctrl+Z 復原、Ctrl+Shift+Z 或 Ctrl+Y 重做（拖曳、改名、改權重、打字、排版都能復原）</li>
+        <li>只顯示點時，滑鼠停在點上會顯示名稱；點擊一樣可以改名</li>
+        <li>拖曳節點：移動節點</li>
+        <li>拖曳空白處：平移畫面</li>
+        <li>滾輪：縮放</li>
+        <li>複製 JSON 後，點一下畫布按 Ctrl+V 就能貼上匯入（等同匯入 JSON）</li>
+      </ul>
+    </details>
+    <details open>
+      <summary>進階：產生器、定義、運算</summary>
+      <ul>
+        <li><code>1..5</code>、<code>a..e</code>、<code>v1..v8</code>：一串節點</li>
+        <li><code>K(a,b,c,d)</code>：完全圖（clique）</li>
+        <li><code>K(1..3 | 4..6)</code>：完全二分圖；多個 <code>|</code> ＝完全多分圖</li>
+        <li><code>P(1..5)</code> 路徑、<code>C(1..6)</code> 環、<code>S(0, 1..5)</code> 星（第一個是中心）</li>
+        <li><code>Petersen</code>：Petersen 圖（節點 0–9，外圈 0–4、內圈 5–9）；<code>Petersen(a..j)</code> 自訂 10 個名稱</li>
+      </ul>
+      <ul>
+        <li><code>G(x,y,z) = xy yz:2</code>：定義（自己一行）</li>
+        <li><code>G(a,b,c)</code>：照 G 的關係在 a, b, c 之間畫邊</li>
+        <li><code>H = K(1..3)</code>：沒有參數的定義；寫 <code>H</code> 直接畫，<code>H(a,b,c)</code> 依節點出現順序代入</li>
+      </ul>
+      <ul>
+        <li><code>cart(G,H)</code> 笛卡兒積 G□H</li>
+        <li><code>tensor(G,H)</code> 張量積 G×H</li>
+        <li><code>strong(G,H)</code> 強積 G⊠H</li>
+        <li><code>lex(G,H)</code> 字典積 G[H]</li>
+        <li><code>union(G,H)</code> 聯集、<code>join(G,H)</code> 合併並連接兩邊所有點、<code>comp(G)</code> 補圖</li>
+        <li><code>line(G)</code> 線圖 L(G)：節點叫 <code>a–b</code>（有向圖：<code>a→b</code>）；<code>line(Petersen)</code> 會畫成三層五邊形（外圈、輻條、內星）</li>
+        <li>參數可以是任何圖，可以巢狀：<code>comp(cart(K(a,b), C(1..4)))</code></li>
+        <li>乘積的節點叫 <code>(a,1)</code></li>
+      </ul>
+      <ul>
+        <li><code>#</code> 後面是註解</li>
+        <li>有向圖時，K / P / C / S 的邊依照寫的順序；多分圖由前一組指向後一組</li>
+        <li>產生器重疊時不會出現重邊；手打的邊照舊可以重複</li>
+        <li>產生的節點和邊不能在圖上點擊修改，請改文字</li>
+      </ul>
+    </details>
+  </aside>
+
+  <main>
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg">
+      <g id="world"></g>
+    </svg>
+    <input id="editor" type="text" spellcheck="false" autocomplete="off" hidden>
+  </main>
+
+  <script src="graphlang.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
