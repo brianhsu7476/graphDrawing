@@ -27,6 +27,14 @@
  *                                    Single edges/nodes beat whole graphs; otherwise the later one wins.
  *   weight(12:5 a-b:x K(1..3):1)    sets weights of edges that exist elsewhere (draws nothing);
  *                                    ab: (nothing after :) = no weight. Same priority rules as color.
+ *   scc(G)                           condensation: one node per strongly connected component, named
+ *                                    {a,b,c} (a single node keeps its name), edges between components
+ *   bct(G)                           block-cut tree (圓方樹): G's nodes (round) plus one square node B_1, B_2, ...
+ *                                    per biconnected block, joined to the nodes of that block
+ *   bip(G)                           G drawn as a bipartite graph: two columns (error if G has an odd cycle)
+ *   PG(q)  PG(n, q)                  incidence graph of the projective plane PG(2, q) / space PG(n, q):
+ *                                    points p1.. vs lines L1.. (hyperplanes H1.. when n > 2); q = prime power
+ *   K(A | B) and PG(...) at the top level are drawn in columns (K with 3+ parts: on the sides of a polygon)
  *   Gnp(n, p[, seed])  Gnm(n, m[, seed])   random graphs G(n,p) / G(n,m) on nodes 1..n (or on
  *                                    given names, e.g. Gnp(a..j, 0.3)); same seed -> same graph
  *
@@ -50,18 +58,78 @@
  *              kind = 'edge' | 'node' | 'graph'; keys = edge keys 'a\u0000b' or node names
  *   weightCalls  like colorCalls, for weight(...): { start, end, insert, items: [{ ..., w }] };
  *              edges[i].wSet = true when the weight comes from weight(...)
+ *   nodeShapes Map name -> 'square' for the block nodes made by bct(...)
  *   errors     [{ line, msg }]
  *   defNames   Set of defined graph names
  */
 (function (root) {
   const VERTEX_FUNCS = new Set(['K', 'P', 'C', 'S', 'Petersen']);
-  const GRAPH_FUNCS = new Set(['union', 'join', 'comp', 'cart', 'tensor', 'strong', 'lex', 'line']);
+  const GRAPH_FUNCS = new Set(['union', 'join', 'comp', 'cart', 'tensor', 'strong', 'lex', 'line', 'bip', 'scc', 'bct']);
   const MAX_LINE_EDGES = 2000;
   const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const DEF_RE = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^()]*)\))?\s*=([\s\S]*)$/;
   const MAX_RANGE = 1000;
   const MAX_PRODUCT = 2000;
   const RANDOM_FUNCS = new Set(['Gnp', 'Gnm']);
+  const MAX_PG_NODES = 600;
+
+  // ---------- finite fields GF(q), q = p^k, for PG ----------
+  // Elements are 0..q-1 (base-p digits = polynomial coefficients); returns { add, mul } tables or null.
+  function finiteField(q) {
+    let p = 0;
+    for (let d = 2; d <= q; d++) if (q % d === 0) { p = d; break; }
+    if (!p) return null;
+    let k = 0, t = q;
+    while (t % p === 0) { t /= p; k++; }
+    if (t !== 1) return null;                       // not a prime power
+    const digits = (x) => Array.from({ length: k }, (_, i) => Math.floor(x / p ** i) % p);
+    const num = (ds) => ds.reduce((acc, d, i) => acc + d * p ** i, 0);
+    const add = (a, b) => num(digits(a).map((d, i) => (d + digits(b)[i]) % p));
+    let mod = null;                                   // monic irreducible of degree k (coefficients low..high)
+    if (k > 1) {
+      // polynomial helpers over GF(p), arrays low..high
+      const trim = (a) => { a = a.slice(); while (a.length && a[a.length - 1] === 0) a.pop(); return a; };
+      const inv = (a) => { for (let x = 1; x < p; x++) if ((a * x) % p === 1) return x; return 0; };
+      const rem = (a, b) => {
+        a = trim(a); b = trim(b);
+        const lead = inv(b[b.length - 1]);
+        while (a.length >= b.length) {
+          const f = (a[a.length - 1] * lead) % p, sh = a.length - b.length;
+          for (let i = 0; i < b.length; i++) a[i + sh] = ((a[i + sh] - f * b[i]) % p + p) % p;
+          a = trim(a);
+        }
+        return a;
+      };
+      const monic = (deg) => {   // all monic polynomials of a degree
+        const out = [];
+        for (let x = 0; x < p ** deg; x++) out.push([...Array.from({ length: deg }, (_, i) => Math.floor(x / p ** i) % p), 1]);
+        return out;
+      };
+      for (const f of monic(k)) {
+        let irreducible = true;
+        for (let d = 1; d <= k / 2 && irreducible; d++) for (const g of monic(d)) if (!rem(f, g).length) { irreducible = false; break; }
+        if (irreducible) { mod = f; break; }
+      }
+    }
+    const mulTable = [];
+    for (let a = 0; a < q; a++) {
+      mulTable.push([]);
+      for (let b = 0; b < q; b++) {
+        if (k === 1) { mulTable[a].push((a * b) % p); continue; }
+        const x = digits(a), y = digits(b), prod = new Array(2 * k - 1).fill(0);
+        for (let i = 0; i < k; i++) for (let j = 0; j < k; j++) prod[i + j] = (prod[i + j] + x[i] * y[j]) % p;
+        for (let deg = 2 * k - 2; deg >= k; deg--) {          // reduce with x^k = -(mod[0] + ... )
+          const c = prod[deg];
+          if (!c) continue;
+          prod[deg] = 0;
+          for (let i = 0; i < k; i++) prod[deg - k + i] = ((prod[deg - k + i] - c * mod[i]) % p + p) % p;
+        }
+        mulTable[a].push(num(prod.slice(0, k)));
+      }
+    }
+    const addTable = Array.from({ length: q }, (_, a) => Array.from({ length: q }, (_, b) => add(a, b)));
+    return { add: addTable, mul: mulTable };
+  }
   // colour classes 1, 2, 3, ... (also the canvas palette)
   const PALETTE = ['#e5534b', '#2f81f7', '#2da44e', '#e8912d', '#8957e5', '#d4a72c', '#1b9e9e', '#d6409f', '#6e7781', '#1f2328'];
   const COLOR_NAMES = {
@@ -226,7 +294,8 @@
   // ---------- graph values ----------
   // { vs: [names], vset: Set, es: [{a, b, w, tok, seg, simple}], gen: Set }
   // simple = edge made by a generator/operation; dropped if the same edge exists anyway.
-  const newGraph = () => ({ vs: [], vset: new Set(), es: [], gen: new Set() });
+  // squares = nodes drawn as squares (block nodes of bct)
+  const newGraph = () => ({ vs: [], vset: new Set(), es: [], gen: new Set(), squares: new Set() });
   function addV(g, v, gen) {
     if (!g.vset.has(v)) { g.vset.add(v); g.vs.push(v); }
     if (gen) g.gen.add(v);
@@ -239,7 +308,10 @@
     for (const v of src.vs) addV(dst, v);
     for (const v of src.gen) dst.gen.add(v);
     for (const e of src.es) dst.es.push(e);
+    for (const v of src.squares) dst.squares.add(v);
   }
+  // SCC and block algorithms live in layouts.js (also used for drawing)
+  const algorithms = () => (typeof root.stronglyConnected === 'function' ? root : require('./layouts.js'));
 
   function parseGraph(text, directed) {
     const out = {
@@ -268,7 +340,7 @@
       if (!m) continue;
       ln.isDef = true;
       const name = m[1];
-      if (VERTEX_FUNCS.has(name) || GRAPH_FUNCS.has(name) || RANDOM_FUNCS.has(name) || name === 'color' || name === 'weight') {
+      if (VERTEX_FUNCS.has(name) || GRAPH_FUNCS.has(name) || RANDOM_FUNCS.has(name) || name === 'color' || name === 'weight' || name === 'PG') {
         out.errors.push({ line: ln.no, msg: `「${name}」是內建名稱，不能重新定義` });
         continue;
       }
@@ -543,12 +615,176 @@
       if (RANDOM_FUNCS.has(name)) return randomGraph(name, inner, innerStart, ctx);
       if (name === 'color') return colorCall(inner, innerStart, ctx);
       if (name === 'weight') return weightCall(inner, innerStart, ctx);
+      if (name === 'PG') return projective(inner);
       if (GRAPH_FUNCS.has(name)) {
         const inside = { lit: false, env: ctx.env, stack: ctx.stack };
         const args = splitTop(inner, innerStart, (ch) => ch === ',').map((a) => evalItems(a.text, a.start, inside));
         return operation(name, args, ctx);
       }
       fail(`沒有「${name}」這個函式或定義`);
+    }
+
+    // PG(q) / PG(n, q): points of PG(n, q) joined to the hyperplanes (lines when n = 2) through them
+    function projective(inner) {
+      const args = inner.split(',').map((a) => a.trim());
+      if (args.length < 1 || args.length > 2 || args.some((a) => !/^\d+$/.test(a))) {
+        fail('PG(q) 或 PG(n, q)：n、q 要是正整數，例如 PG(2) 或 PG(3, 2)');
+      }
+      const [n, q] = args.length === 1 ? [2, Number(args[0])] : args.map(Number);
+      if (n < 2) fail('PG(n, q)：n 至少是 2');
+      const F = q >= 2 ? finiteField(q) : null;
+      if (!F) fail(`PG：q 要是質數的次方（2, 3, 4, 5, 7, 8, 9, 11, …），這裡是 ${q}`);
+      const N = (q ** (n + 1) - 1) / (q - 1);
+      if (2 * N > MAX_PG_NODES) fail(`PG(${n}, ${q}) 會有 ${2 * N} 個節點，太大了（最多 ${MAX_PG_NODES}）`);
+      // normalised vectors: first non-zero coordinate is 1
+      const vecs = [];
+      const v = new Array(n + 1).fill(0);
+      const rec = (i, seenNonZero) => {
+        if (i > n) { if (seenNonZero) vecs.push(v.slice()); return; }
+        for (let x = 0; x < q; x++) {
+          if (!seenNonZero && x > 1) break;
+          v[i] = x;
+          rec(i + 1, seenNonZero || x === 1);
+        }
+        v[i] = 0;
+      };
+      rec(0, false);
+      const dot = (a, b) => a.reduce((acc, x, i) => F.add[acc][F.mul[x][b[i]]], 0);
+      const P = vecs.map((_, i) => `p${i + 1}`);
+      const L = vecs.map((_, i) => `${n === 2 ? 'L' : 'H'}${i + 1}`);
+      const g = newGraph();
+      for (const x of P) addV(g, x, true);
+      for (const x of L) addV(g, x, true);
+      for (let i = 0; i < vecs.length; i++) {
+        for (let j = 0; j < vecs.length; j++) if (dot(vecs[i], vecs[j]) === 0) addE(g, P[i], L[j], null, { simple: true });
+      }
+      g.shape = { kind: 'parts', parts: [P, L] };
+      return g;
+    }
+
+    // scc(G): one node per strongly connected component (in undirected mode: connected component)
+    function condensation(G) {
+      let comps = algorithms().stronglyConnected(G.vs, directed ? G.es : G.es.flatMap((e) => [e, { a: e.b, b: e.a }])).reverse();
+      // in order of appearance; when directed, as close to that as a topological order allows
+      const at = new Map(G.vs.map((v, i) => [v, i]));
+      const first = (c) => Math.min(...c.map((v) => at.get(v)));
+      comps = comps.sort((x, y) => first(x) - first(y));
+      if (directed) {
+        const ci = new Map(); comps.forEach((c, i) => c.forEach((v) => ci.set(v, i)));
+        const indeg = comps.map(() => 0), out = comps.map(() => new Set());
+        for (const e of G.es) { const a = ci.get(e.a), b = ci.get(e.b); if (a !== b && !out[a].has(b)) { out[a].add(b); indeg[b]++; } }
+        const order = [], ready = new Set(comps.map((_, i) => i).filter((i) => !indeg[i]));
+        while (ready.size) {
+          const i = Math.min(...ready);   // earliest-appearing component that is ready
+          ready.delete(i); order.push(comps[i]);
+          for (const j of out[i]) if (--indeg[j] === 0) ready.add(j);
+        }
+        comps = order;
+      }
+      const nameOf = new Map();
+      const g = newGraph();
+      for (const c of comps) {
+        const members = G.vs.filter((v) => c.includes(v));   // in the graph's own order
+        const nm = members.length === 1 ? members[0] : `{${members.join(',')}}`;
+        for (const v of members) nameOf.set(v, nm);
+        addV(g, nm, true);
+      }
+      for (const e of G.es) {
+        const a = nameOf.get(e.a), b = nameOf.get(e.b);
+        if (a !== b) addE(g, a, b, null, { simple: true });
+      }
+      return g;
+    }
+
+    // bct(G): the block-cut tree (圓方樹): G's nodes, plus a square node per biconnected block
+    // joined to every node of that block. Bridges are blocks too; an isolated node stays alone.
+    function blockCutTree(G) {
+      // numbered in order of appearance of their nodes (each block lists its nodes in G's order)
+      const at = new Map(G.vs.map((v, i) => [v, i]));
+      const blocks = algorithms().biconnectedBlocks(G.vs, G.es).filter((B) => B.length > 1)
+        .sort((x, y) => { for (let i = 0; i < Math.min(x.length, y.length); i++) { const d = at.get(x[i]) - at.get(y[i]); if (d) return d; } return x.length - y.length; });
+      const g = newGraph();
+      for (const v of G.vs) addV(g, v, G.gen.has(v));
+      // B_1, B_2, ... (3+ characters, so they can be typed bare, e.g. color(red, B_1));
+      // primes added if G already uses such names
+      let suffix = '';
+      while (blocks.some((_, i) => g.vset.has(`B_${i + 1}${suffix}`))) suffix += "'";
+      blocks.forEach((B, i) => {
+        const sq = `B_${i + 1}${suffix}`;
+        addV(g, sq, true);
+        g.squares.add(sq);
+        for (const v of B) addE(g, sq, v, null, { simple: true });
+      });
+      return g;
+    }
+
+    // bip(G): same graph, tagged to be drawn as two columns (a 2-colouring, component by component)
+    function bipartite(G) {
+      const nb = new Map(G.vs.map((v) => [v, []]));
+      for (const e of G.es) { nb.get(e.a).push(e.b); nb.get(e.b).push(e.a); }
+      const side = new Map();
+      for (const s0 of G.vs) {
+        if (side.has(s0)) continue;
+        side.set(s0, 0);
+        const queue = [s0];
+        while (queue.length) {
+          const u = queue.shift();
+          for (const w of nb.get(u)) {
+            if (w === u) fail(`bip：${u} 有自環，不是二分圖`);
+            if (!side.has(w)) { side.set(w, 1 - side.get(u)); queue.push(w); }
+            else if (side.get(w) === side.get(u)) fail(`bip：這張圖不是二分圖（${u} 和 ${w} 在同一個奇環上）`);
+          }
+        }
+      }
+      const g = newGraph();
+      mergeInto(g, G);
+      g.shape = { kind: 'parts', parts: [G.vs.filter((v) => side.get(v) === 0), G.vs.filter((v) => side.get(v) === 1)] };
+      return g;
+    }
+
+    // Layout hints for a graph made of independent parts (K(A|B|...), bip, PG), top level only.
+    // 2 parts: two columns, ordered to cut down crossings. 3+ parts: each part on one side of a regular polygon.
+    const GAP = 55 / 150;   // node spacing in hint units (the app draws 1 unit = 150 px × scale)
+    function partHints(parts, es) {
+      parts = parts.filter((pt) => pt.length);
+      if (parts.length < 2) return;
+      const group = hintGroup++;
+      if (parts.length === 2) {
+        let [A, B] = parts.map((pt) => pt.slice());
+        // barycentre sweeps: sort each column by the mean position of its neighbours in the other
+        const nb = new Map([...A, ...B].map((v) => [v, []]));
+        for (const e of es) if (nb.has(e.a) && nb.has(e.b)) { nb.get(e.a).push(e.b); nb.get(e.b).push(e.a); }
+        const sweep = (fixed, moving) => {
+          const at = new Map(fixed.map((v, i) => [v, i / Math.max(1, fixed.length - 1)]));
+          const own = new Map(moving.map((v, i) => [v, i / Math.max(1, moving.length - 1)]));
+          const key = (v) => { const xs = nb.get(v).filter((w) => at.has(w)); return xs.length ? xs.reduce((s2, w) => s2 + at.get(w), 0) / xs.length : own.get(v); };
+          const ks = new Map(moving.map((v) => [v, key(v)]));
+          return moving.slice().sort((x, y) => ks.get(x) - ks.get(y));
+        };
+        for (let it = 0; it < 8; it++) { B = sweep(A, B); A = sweep(B, A); }
+        const m = Math.max(A.length, B.length);
+        const scale = Math.max(1, ((m - 1) * GAP) / 2);
+        // columns are apart by ~0.8 of their height (at least 150 px), so tall ones don't look cramped
+        const half = Math.max(0.5, 0.4 * ((m - 1) * GAP) / scale);
+        [A, B].forEach((col, c) => col.forEach((v, i) => {
+          out.hints.set(v, { x: c ? half : -half, y: ((i - (col.length - 1) / 2) * GAP) / scale, group, scale });
+        }));
+        return;
+      }
+      const k = parts.length, m = Math.max(...parts.map((pt) => pt.length));
+      const side = 2 * Math.sin(Math.PI / k);
+      const scale = Math.max(1, ((m + 1) * GAP) / side);
+      const corner = (j) => {
+        const a = -Math.PI / 2 - Math.PI / k + (2 * Math.PI * j) / k;
+        return { x: Math.cos(a), y: Math.sin(a) };
+      };
+      parts.forEach((pt, j) => {
+        const c0 = corner(j), c1 = corner(j + 1);
+        pt.forEach((v, i) => {
+          const t = (i + 1) / (pt.length + 1);
+          out.hints.set(v, { x: c0.x + (c1.x - c0.x) * t, y: c0.y + (c1.y - c0.y) * t, group, scale });
+        });
+      });
     }
 
     function generator(name, parts, flat, ctx) {
@@ -565,6 +801,7 @@
               for (const u of parts[p]) for (const v of parts[q]) edge(u.name, v.name);
             }
           }
+          g.shape = { kind: 'parts', parts: parts.map((pt) => [...new Set(pt.map((v) => v.name))]) };
         }
       } else if (name === 'Petersen') {
         if (parts.length > 1) fail('Petersen(...) 不能用 |');
@@ -629,8 +866,10 @@
       const map = new Map(g.vs.map((v, i) => [v, args[i]]));
       const r = newGraph();
       for (const v of g.vs) addV(r, map.get(v).name, map.get(v).gen);
+      for (const v of g.squares) r.squares.add(map.get(v).name);
       for (const e of g.es) addE(r, map.get(e.a).name, map.get(e.b).name, e.w, { simple: e.simple });
-      if (g.shape) r.shape = { ...g.shape, ns: g.shape.ns.map((v) => map.get(v).name) };
+      if (g.shape && g.shape.ns) r.shape = { ...g.shape, ns: g.shape.ns.map((v) => map.get(v).name) };
+      if (g.shape && g.shape.parts) r.shape = { ...g.shape, parts: g.shape.parts.map((pt) => pt.map((v) => map.get(v).name)) };
       return r;
     }
 
@@ -750,6 +989,14 @@
         }
         return g;
       }
+      if (name === 'scc' || name === 'bct') {
+        if (args.length !== 1) fail(`${name}(...) 只能放一個圖`);
+        return name === 'scc' ? condensation(args[0]) : blockCutTree(args[0]);
+      }
+      if (name === 'bip') {
+        if (args.length !== 1) fail('bip(...) 只能放一個圖');
+        return bipartite(args[0]);
+      }
       if (name === 'line') {
         if (args.length !== 1) fail('line(...) 只能放一個圖');
         return lineGraph(args[0], ctx);
@@ -775,7 +1022,9 @@
       curLine = ln.no;
       for (const piece of splitTop(ln.text, ln.start, isSpaceSep)) {
         try {
-          mergeInto(top, evalItem(piece, { lit: true, env: null, stack: [] }));
+          const g = evalItem(piece, { lit: true, env: null, stack: [] });
+          if (g.shape && g.shape.kind === 'parts') partHints(g.shape.parts, g.es);
+          mergeInto(top, g);
         } catch (e) {
           if (!(e instanceof Fail)) throw e;
           out.errors.push({ line: ln.no, msg: e.message });
@@ -843,6 +1092,7 @@
     for (const [k, v] of weightBest) for (const i of edgeIdx.get(k)) { out.edges[i].w = v.w; out.edges[i].wSet = true; }
     for (const [k, v] of nodeBest) if (v.color) out.nodeColors.set(k, v.color);
     out.nodes = top.vs;
+    out.nodeShapes = new Map([...top.squares].map((v) => [v, 'square']));
     out.generated = top.gen;
     out.errors.sort((x, y) => x.line - y.line);
     return out;

@@ -28,6 +28,11 @@
     <textarea id="input" spellcheck="false" placeholder="a b c ab bc"></textarea>
     <p id="status"></p>
 
+    <div class="segmented" role="radiogroup" aria-label="排版方式">
+      <label title="彈簧模型，自由排版"><input type="radio" name="layout" value="force" checked> 力導向</label>
+      <label><input type="radio" name="layout" value="scc"> SCC＋DAG</label>
+      <label title="每個雙連通分量（block）畫成一圈，割點把它們串成一棵樹"><input type="radio" name="layout" value="bct"> 圓方樹</label>
+    </div>
     <div class="buttons">
       <button id="btn-layout" title="從目前位置開始自動排版">自動排版</button>
       <button id="btn-shuffle" title="隨機打散後重新排版">重新打散</button>
@@ -84,7 +89,11 @@
       <ul>
         <li><code>1..5</code>、<code>a..e</code>、<code>v1..v8</code>：一串節點</li>
         <li><code>K(a,b,c,d)</code>：完全圖（clique）</li>
-        <li><code>K(1..3 | 4..6)</code>：完全二分圖；多個 <code>|</code> ＝完全多分圖</li>
+        <li><code>K(1..3 | 4..6)</code>：完全二分圖，畫成左右兩排；多個 <code>|</code> ＝完全多分圖，每一組排在多邊形的一條邊上</li>
+        <li><code>scc(G)</code>：縮點圖（condensation）：每個強連通分量變成一個點，名稱像 <code>{a,b,c}</code>（只有一個點的保留原名）；無向圖時就是連通分量</li>
+        <li><code>bct(G)</code>：圓方樹：G 的點（圓）加上每個雙連通分量一個方形點 <code>B_1</code>、<code>B_2</code>…（依出現順序），方點連到該 block 的所有點；搭配排版方式「圓方樹」或「力導向」</li>
+        <li><code>bip(G)</code>：把任何二分圖畫成左右兩排，例如 <code>bip(C(1..6))</code>、<code>bip(cart(C(1..4), P(a..c)))</code>（有奇環會提示不是二分圖）</li>
+        <li><code>PG(q)</code>：射影平面 PG(2, q) 的關聯圖（點 <code>p1..</code> 在左、線 <code>L1..</code> 在右，點在線上就相連）；<code>PG(2)</code> 就是 Heawood 圖。<code>PG(n, q)</code>：PG(n, q) 的點與超平面 <code>H1..</code>。q 要是質數的次方（2, 3, 4, 5, 7, 8, 9, …）</li>
         <li><code>P(1..5)</code> 路徑、<code>C(1..6)</code> 環、<code>S(0, 1..5)</code> 星（第一個是中心）</li>
         <li><code>Petersen</code>：Petersen 圖（節點 0–9，外圈 0–4、內圈 5–9）；<code>Petersen(a..j)</code> 自訂 10 個名稱</li>
         <li><code>color(red, 12 23 34)</code>：把邊 1–2、2–3、3–4 塗紅；只塗色，不會新增點或邊</li>
@@ -115,6 +124,9 @@
         <li>乘積的節點叫 <code>(a,1)</code></li>
       </ul>
       <ul>
+        <li>排版方式「SCC＋DAG」（有向圖）：每個強連通分量畫成一圈，分量之間的邊都由上往下</li>
+        <li>排版方式「圓方樹」：每個雙連通分量（block）畫成一圈，割點是相鄰兩圈共用的點，整體排成樹（有向圖看成無向圖）</li>
+        <li>這兩種排版在點或邊改變時會整張重排；只改顏色、權重時不會動。「重新打散」只在力導向可用</li>
         <li><code>#</code> 後面是註解</li>
         <li>有向圖時，K / P / C / S 的邊依照寫的順序；多分圖由前一組指向後一組</li>
         <li>產生器重疊時不會出現重邊；手打的邊照舊可以重複</li>
@@ -130,6 +142,7 @@
     <input id="editor" type="text" spellcheck="false" autocomplete="off" hidden>
   </main>
 
+  <script src="layouts.js"></script>
   <script src="graphlang.js"></script>
   <script src="app.js"></script>
 </body>

@@ -39,6 +39,11 @@ function isDark(hex) {
 let graph = parseGraph('', false);
 let directed = false;
 let showLabels = true;   // false = draw nodes as small dots without names
+// how automatic layout works: 'force' (spring layout), 'scc' (directed: SCC rings in DAG layers),
+// 'bct' (block-cut tree, 圓方樹). The structured ones lay out the whole graph whenever its
+// shape changes; layouts.js has the algorithms.
+let layoutMode = 'force';
+let structureSig = '';   // nodes + edges the current structured layout was computed for
 const pos = new Map();                   // name -> {x, y} in world coords
 let view = { cx: 0, cy: 0, s: 1 };       // world point shown at screen center, and zoom
 let simHandle = null;
@@ -295,8 +300,16 @@ function buildScene(interactive = true) {
     const g = el('g', interactive ? { 'data-node': n } : {});
     const dragging = drag && drag.type === 'node' && drag.name === n;
     const color = graph.nodeColors.get(n) || null;
+    // block nodes of bct(...) are squares; everything else a circle
+    const square = graph.nodeShapes && graph.nodeShapes.get(n) === 'square';
+    const shape = (attrs) => {
+      if (!square) return el('circle', attrs);
+      const { cx, cy, r, ...rest } = attrs;
+      const h = r * 0.9;   // a square looks bigger than a circle of the same radius
+      return el('rect', { x: cx - h, y: cy - h, width: 2 * h, height: 2 * h, rx: 3, ...rest });
+    };
     if (showLabels) {
-      g.appendChild(el('circle', {
+      g.appendChild(shape({
         cx: p.x, cy: p.y, r: radius(n),
         fill: color || (dragging ? STYLE.dragFill : STYLE.nodeFill),
         stroke: color && color !== '#ffffff' ? color : STYLE.nodeStroke, 'stroke-width': STYLE.nodeStrokeWidth,
@@ -313,7 +326,7 @@ function buildScene(interactive = true) {
         g.appendChild(title);
         g.appendChild(el('circle', { cx: p.x, cy: p.y, r: 12, fill: 'transparent', class: 'hit' }));
       }
-      g.appendChild(el('circle', dot));
+      g.appendChild(shape(dot));
     }
     nodeLayer.appendChild(g);
   }
@@ -332,8 +345,9 @@ function render() {
   updateUndoButtons();
 }
 
+let layoutNote = '';   // what the current structured layout found (second status line)
 function showStatus() {
-  const count = `${graph.nodes.length} 個節點，${graph.edges.length} 條邊`;
+  const count = `${graph.nodes.length} 個節點，${graph.edges.length} 條邊` + (layoutNote ? `\n${layoutNote}` : '');
   const errs = graph.errors;
   statusEl.classList.toggle('error', errs.length > 0);
   if (!errs.length) { statusEl.textContent = count; statusEl.title = ''; return; }
@@ -402,6 +416,7 @@ function stopLayout() {
  * @param {object} opts { iterations, fitAfter }
  */
 function runLayout(movable = null, { iterations = 300, fitAfter = false } = {}) {
+  if (layoutMode !== 'force') { structuredLayout(); return; }
   // If a layout is still running, merge it in so its nodes aren't left half-placed.
   if (simHandle !== null && simJob) {
     movable = movable === null || simJob.movable === null
@@ -491,6 +506,65 @@ function runLayout(movable = null, { iterations = 300, fitAfter = false } = {}) 
   simHandle = requestAnimationFrame(step);
 }
 
+const structureKey = () => `${directed}|${graph.nodes.join('\u0001')}|${graph.edges.map((e) => e.a + '\u0000' + e.b).join('\u0001')}`;
+
+// what a structured layout found, shown in the status line so the switch visibly does something
+function layoutSummary() {
+  if (layoutMode === 'scc' && directed) {
+    const comps = stronglyConnected(graph.nodes, graph.edges);
+    const big = comps.filter((c) => c.length > 1).length;
+    return `SCC＋DAG：${comps.length} 個強連通分量（${big} 個超過一個點）`;
+  }
+  const blocks = biconnectedBlocks(graph.nodes, graph.edges);
+  const count = new Map();
+  for (const B of blocks) for (const v of B) count.set(v, (count.get(v) || 0) + 1);
+  const cuts = [...count.values()].filter((c) => c > 1).length;
+  const one = blocks.length === 1 ? '（整張圖是一個 block，所以就是一圈）' : '';
+  return `圓方樹：${blocks.length} 個 block、${cuts} 個割點${one}`;
+}
+
+// SCC + DAG or block-cut tree for the whole graph; nodes glide to their places, then the view fits.
+const STRUCT_MS = 500;
+function structuredLayout() {
+  stopLayout();
+  if (!graph.nodes.length) { render(); return; }
+  const target = layoutMode === 'scc' && directed
+    ? sccLayout(graph.nodes, graph.edges)
+    : blockCutLayout(graph.nodes, graph.edges);
+  structureSig = structureKey();
+  layoutNote = layoutSummary();
+  // centre the new drawing where the graph is now, so the glide is short
+  const have = graph.nodes.filter((n) => pos.has(n));
+  const cx = have.length ? have.reduce((t, n) => t + pos.get(n).x, 0) / have.length : view.cx;
+  const cy = have.length ? have.reduce((t, n) => t + pos.get(n).y, 0) / have.length : view.cy;
+  const ts = [...target.values()];
+  const tx = (Math.min(...ts.map((p) => p.x)) + Math.max(...ts.map((p) => p.x))) / 2;
+  const ty = (Math.min(...ts.map((p) => p.y)) + Math.max(...ts.map((p) => p.y))) / 2;
+  for (const p of ts) { p.x += cx - tx; p.y += cy - ty; }
+  for (const n of graph.nodes) if (!pos.has(n)) pos.set(n, { x: cx, y: cy });   // new nodes grow out of the middle
+  const from = new Map(graph.nodes.map((n) => [n, { ...pos.get(n) }]));
+  simJob = { movable: null, fitAfter: true };
+  const t0 = performance.now();
+  const step = () => {
+    const t = Math.min(1, (performance.now() - t0) / STRUCT_MS);
+    const k = 1 - Math.pow(1 - t, 3);
+    for (const n of graph.nodes) {
+      const a = from.get(n), b = target.get(n);
+      if (!a || !b || !pos.has(n)) continue;
+      if (drag && drag.type === 'node' && drag.name === n) continue;
+      pos.set(n, { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k });
+    }
+    render();
+    if (t < 1) { simHandle = requestAnimationFrame(step); return; }
+    simHandle = null;
+    simJob = null;
+    fitView(true);
+    save();
+    commitHistory();
+  };
+  simHandle = requestAnimationFrame(step);
+}
+
 // Give positions to nodes that don't have one yet: near their placed neighbours.
 function placeNewNodes(newNodes) {
   const adj = new Map(graph.nodes.map((n) => [n, []]));
@@ -517,19 +591,41 @@ function placeNewNodes(newNodes) {
 }
 
 // ---------- text -> graph ----------
-// relayout: existing nodes to lay out again as well (e.g. after new random edges)
-function applyText(relayout = null) {
+// Each node's neighbours, as a comparable string.
+function neighbourKeys(g) {
+  const nb = new Map(g.nodes.map((n) => [n, []]));
+  for (const { a, b } of g.edges) { if (a === b) continue; nb.get(a).push(b); nb.get(b).push(a); }
+  return new Map([...nb].map(([n, l]) => [n, l.sort().join('\u0000')]));
+}
+const REWIRE_SHARE = 0.5;   // this share of the nodes rewired at once counts as a new drawing
+
+// rewired = true after 🎲 重抽: every node whose neighbours changed is placed again from scratch.
+// Without it, the same happens when a text change rewires at least half the nodes (e.g. a new seed
+// typed by hand); smaller edits keep the drawing and only nudge the new nodes in.
+function applyText(rewired = false) {
   appliedText = input.value;
+  const prev = graph;
   const next = parse(input.value);
   const nextSet = new Set(next.nodes);
 
   for (const n of [...pos.keys()]) if (!nextSet.has(n)) pos.delete(n);
   graph = next;
 
+  // nodes kept by name whose neighbours are now different: their old spots no longer mean anything
+  // (e.g. the squares B_1, B_2, ... of bct(...) after a new random graph)
+  if (layoutMode === 'force') {
+    const before = neighbourKeys(prev), after = neighbourKeys(graph);
+    const changed = graph.nodes.filter((n) => pos.has(n) && before.has(n) && before.get(n) !== after.get(n));
+    if (changed.length && (rewired || changed.length >= Math.max(3, REWIRE_SHARE * graph.nodes.length))) {
+      for (const n of changed) pos.delete(n);
+    }
+  }
+
   const fresh = graph.nodes.filter((n) => !pos.has(n));
-  const again = relayout ? graph.nodes.filter((n) => relayout.has(n) && pos.has(n)) : [];
-  if (!fresh.length && again.length) {
-    runLayout(new Set(again), { iterations: 300 });   // records the undo step when it finishes
+  if (layoutMode !== 'force') {
+    // structured layouts redo the whole drawing when nodes or edges change (not for colours etc.)
+    if (fresh.length || structureKey() !== structureSig) structuredLayout();
+    else { render(); save(); commitHistory(); }
     return;
   }
   if (!fresh.length) { render(); save(); commitHistory(); return; }
@@ -538,8 +634,10 @@ function applyText(relayout = null) {
   const pinned = placeHinted(fresh);       // e.g. Petersen in its classic shape; the layout leaves these alone
   const rest = fresh.filter((n) => !pinned.has(n));
   placeNewNodes(rest);
-  if (rest.length || again.length) {
-    runLayout(new Set([...rest, ...again]), keptAny ? { iterations: again.length ? 300 : 150 } : { iterations: 300, fitAfter: true });
+  if (rest.length) {
+    // many nodes placed again: give the layout as long as a new graph gets
+    const many = rest.length >= REWIRE_SHARE * graph.nodes.length;
+    runLayout(new Set(rest), keptAny && !many ? { iterations: 150 } : { iterations: 300, fitAfter: true });
   } else {
     fitView(keptAny);   // glide if there was a view to keep, else jump
     save();
@@ -591,6 +689,7 @@ function snapshot() {
     version: FORMAT_VERSION,
     directed,
     labels: showLabels,
+    layout: layoutMode,
     text: input.value,
     nodes,
     view: { ...view },
@@ -604,6 +703,7 @@ function loadSnapshot(data) {
   stopLayout();
   setDirected(data.directed === true);
   setLabels(data.labels !== false);   // files from before this option show names
+  setLayoutMode(['force', 'scc', 'bct'].includes(data.layout) ? data.layout : 'force');
   input.value = data.text;
   appliedText = data.text;
   graph = parse(data.text);
@@ -616,6 +716,8 @@ function loadSnapshot(data) {
   if (data.view && [data.view.cx, data.view.cy, data.view.s].every(Number.isFinite) && data.view.s > 0) {
     view = { cx: data.view.cx, cy: data.view.cy, s: data.view.s };
   }
+  structureSig = structureKey();   // the saved positions are the drawing; don't redo it
+  layoutNote = layoutMode === 'force' ? '' : layoutSummary();
   const missing = graph.nodes.filter((n) => !pos.has(n));
   if (missing.length) {
     placeNewNodes(missing);
@@ -679,6 +781,8 @@ function restoreState(st) {
   for (const [n, x, y] of st.nodes) pos.set(n, { x, y });
   const missing = graph.nodes.filter((n) => !pos.has(n));
   if (missing.length) placeNewNodes(missing);   // shouldn't happen; just in case
+  structureSig = structureKey();   // undo brings back the drawing as it was
+  layoutNote = layoutMode === 'force' ? '' : layoutSummary();
   render();
   save();
 }
@@ -1245,7 +1349,8 @@ document.getElementById('btn-shuffle').addEventListener('click', () => {
 document.getElementById('btn-fit').addEventListener('click', () => { fitView(); save(); });
 document.getElementById('btn-reroll').addEventListener('click', reroll);
 
-// 🎲: write new seeds into every Gnp(...) / Gnm(...) in the text, then lay those nodes out again.
+// 🎲: write new seeds into every Gnp(...) / Gnm(...) in the text, then lay out again every node
+// whose neighbours changed.
 // The seed lives in the text, so the result is kept by undo, export/import and retyping.
 function reroll() {
   flushInput();
@@ -1265,7 +1370,7 @@ function reroll() {
       : { start: r.insert, end: r.insert, text: ', ' + seed };
   });
   input.value = replaceSpans(input.value, reps);
-  applyText(g.randomNodes);
+  applyText(true);
 }
 document.getElementById('btn-export').addEventListener('click', exportJSON);
 document.getElementById('btn-copy').addEventListener('click', copyJSON);
@@ -1301,11 +1406,58 @@ const kindRadios = document.querySelectorAll('input[name="kind"]');
 function setDirected(value) {
   directed = value;
   for (const r of kindRadios) r.checked = (r.value === 'directed') === value;
+  updateLayoutControls();
 }
 for (const r of kindRadios) {
   r.addEventListener('change', () => {
     // products and complements depend on direction, so rebuild the graph from the text
-    if (r.checked) { directed = r.value === 'directed'; applyText(); }
+    if (!r.checked) return;
+    directed = r.value === 'directed';
+    if (!directed && layoutMode === 'scc') {
+      setLayoutMode('force');
+      notify('SCC＋DAG 排版只適用於有向圖，已改回力導向');
+    }
+    updateLayoutControls();
+    applyText();
+  });
+}
+
+const layoutRadios = document.querySelectorAll('input[name="layout"]');
+function setLayoutMode(mode) {
+  layoutMode = mode;
+  if (mode === 'force') layoutNote = '';
+  for (const r of layoutRadios) r.checked = r.value === mode;
+  updateLayoutControls();
+}
+function updateLayoutControls() {
+  for (const r of layoutRadios) {
+    if (r.value !== 'scc') continue;
+    r.disabled = !directed;
+    r.parentElement.title = directed
+      ? '每個強連通分量畫成一圈，分量依照它們形成的 DAG 由上往下分層'
+      : 'SCC＋DAG 只適用於有向圖（先切到「有向圖」）';
+  }
+  document.getElementById('btn-shuffle').disabled = layoutMode !== 'force';
+}
+for (const r of layoutRadios) {
+  r.parentElement.addEventListener('click', (e) => {
+    // the label passes the click on to its (hidden) radio, which bubbles back here: handle it once
+    if (e.target === r) return;
+    // a greyed-out option would otherwise ignore the click silently
+    if (r.disabled) { notify('SCC＋DAG 只適用於有向圖：請先切到上面的「有向圖」'); return; }
+    // Clicking the option that is already selected fires no 'change' event, so it used to do
+    // nothing, e.g. after a reload restored SCC＋DAG as the mode. Now it lays the graph out again.
+    if (r.checked) {
+      flushInput();
+      runLayout(null, { fitAfter: true });
+    }
+  });
+  r.addEventListener('change', () => {
+    if (!r.checked) return;
+    flushInput();
+    setLayoutMode(r.value);
+    save();
+    runLayout(null, { fitAfter: true });   // the force layout starts from where the nodes are now
   });
 }
 
@@ -1335,6 +1487,7 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- startup ----------
 (function init() {
+  updateLayoutControls();
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) { loadSnapshot(JSON.parse(saved)); return; }

@@ -48,6 +48,7 @@ label { font-size: 13px; font-weight: 600; color: #57606a; }
 .segmented label + label { border-left: 1px solid #d0d7de; }
 .segmented input { display: none; }
 .segmented label:has(input:checked) { background: #0969da; color: #fff; }
+.segmented label:has(input:disabled) { color: #8c959f; cursor: not-allowed; }
 
 #input {
   width: 100%;
@@ -104,16 +105,16 @@ main { flex: 1; position: relative; min-width: 0; }
 }
 #canvas.panning { cursor: grabbing; }
 #canvas [data-node] { cursor: pointer; }
-#canvas:not(.painting) [data-node]:hover circle:not(.colored) { fill: #ddf4ff; }
+#canvas:not(.painting) [data-node]:hover :is(circle, rect):not(.colored):not(.dot) { fill: #ddf4ff; }
 #canvas [data-node]:hover circle.hit { fill: transparent; }
-#canvas:not(.painting) [data-node]:hover circle.dot { fill: #54aeff; }
+#canvas:not(.painting) [data-node]:hover .dot { fill: #54aeff; }
 #canvas [data-edge] { cursor: pointer; }
 #canvas:not(.painting) g[data-edge]:hover .edge-line { stroke: #0969da; stroke-width: 3; }
 #canvas:not(.painting) g[data-edge]:hover .edge-arrow { fill: #0969da; }
 /* paint mode: keep the real colours visible, just make the target thicker */
 #canvas.painting [data-node], #canvas.painting [data-edge] { cursor: crosshair; }
 #canvas.painting g[data-edge]:hover .edge-line { stroke-width: 6; }
-#canvas.painting [data-node]:hover circle:not(.hit) { stroke-width: 4; }
+#canvas.painting [data-node]:hover :is(circle, rect):not(.hit) { stroke-width: 4; }
 
 .paintbar { display: flex; gap: 6px; align-items: center; }
 #btn-paint { flex: 0 0 auto; padding: 6px 8px; }
